@@ -1,0 +1,19 @@
+{
+  "name": "gemini-dsh-bridge",
+  "version": "0.1.0",
+  "description": "Zero-LLM local DeepSeek Harness (dsh) MCP bridge for Google Gemini Desktop over Tailscale Funnel HTTPS + OAuth 2.1",
+  "type": "module",
+  "engines": { "node": ">=24.0.0" },
+  "keywords": ["mcp", "gemini", "gemini-desktop", "deepseek-harness", "dsh", "oauth2", "tailscale-funnel"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "probe": "node ./scripts/probe_phase0.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/bridge.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.8.0" }
+}

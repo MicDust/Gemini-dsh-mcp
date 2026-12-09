@@ -1,0 +1,29 @@
+﻿server:
+  host: "127.0.0.1"
+  port: 8787
+  public_base_url: ""
+allowed_workspaces: []
+  # 示例：- "C:/Projects/YourRepo"
+security:
+  blocked_file_patterns:
+    - "**/.env"
+    - "**/.env.*"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/*.pfx"
+    - "**/.credentials.yaml"
+    - "**/*secret*"
+    - "**/.git/**"
+  history_scope: "allowed_only"
+  # 任意命令可读取当前账户的其他文件并联网；只在理解该边界后开启。
+  enable_pwsh: false
+isolation:
+  worktree_root: "%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"
+  branch_prefix: "task/gemini-"
+oauth:
+  allow_dynamic_registration: true
+  access_token_ttl_hours: 720
+  # Google Gemini 自定义 MCP 动态回调（oauth-redirect*.googleusercontent.com/(r|a)/user_bound_custom-mcp-<hex>）已内置精确格式支持，无需手动粘贴个人后缀。
+  allowed_redirect_uris:
+    - "https://oauth-redirect.googleusercontent.com/r/gemini"
+    - "https://vertexaisearch.cloud.google.com/oauth-redirect"

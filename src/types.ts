@@ -1,0 +1,76 @@
+﻿export type SandboxMode = "read-only" | "workspace-write";
+export interface DshAgent {
+  session: {
+    header: { cwd: string };
+    append(type: string, data: Record<string, unknown>): unknown;
+  };
+}
+export interface AgentHandle { agent: DshAgent; dispose(): Promise<void> }
+export interface JobSnapshot {
+  id: string;
+  kind: string;
+  label: string;
+  status: "running" | "stopping" | "completed" | "killed" | "failed";
+  detail?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+export type DshToolResult = {
+  content: Array<{ type: "text"; text: string }>;
+} & ({ isError: false; value: unknown; meta?: unknown } | {
+  isError: true; error: { message: string; info?: { name?: string; code?: string } };
+});
+export interface DshContext {
+  agents: {
+    create(options: {
+      sessionId: string;
+      meta: { cwd: string };
+      setup(agentCtx: unknown, agent: DshAgent): void;
+    }): Promise<AgentHandle>;
+  };
+  tools: {
+    execute(options: {
+      callId: string;
+      name: "read" | "write" | "edit" | "glob" | "grep" | "pwsh";
+      arguments: Record<string, unknown>;
+      agent: DshAgent;
+      signal: AbortSignal;
+    }): Promise<DshToolResult>;
+  };
+  jobs: {
+    attachController(label: string): () => void;
+    list(caller?: DshAgent): JobSnapshot[];
+    get(id: string, caller?: DshAgent): JobSnapshot;
+    read(id: string, caller?: DshAgent): { text: string; snapshot: JobSnapshot };
+    wait(id: string, timeoutMs: number, caller?: DshAgent, signal?: AbortSignal): Promise<JobSnapshot>;
+    kill(id: string, caller?: DshAgent, reason?: string): "already-finished" | "requested";
+  };
+  effect(callback: () => () => void | Promise<void>): unknown;
+}
+export interface BridgeConfig {
+  readonly projectRoot: string;
+  readonly configPath: string;
+  readonly server: Readonly<{ host: string; port: number; public_base_url: string }>;
+  readonly allowed_workspaces: readonly string[];
+  readonly security: Readonly<{
+    blocked_file_patterns: readonly string[];
+    history_scope: "allowed_only" | "all";
+    enable_pwsh: boolean;
+  }>;
+  readonly isolation: Readonly<{ worktree_root: string; branch_prefix: string }>;
+  readonly oauth: Readonly<{
+    allow_dynamic_registration: boolean;
+    access_token_ttl_hours: number;
+    allowed_redirect_uris: readonly string[];
+  }>;
+  readonly env: Readonly<{
+    authMode: "oauth" | "bearer";
+    adminSecret: string;
+    clientId: string;
+    clientSecret: string;
+    staticToken: string;
+    dshHome: string;
+  }>;
+}
+export type ConfigProvider = () => BridgeConfig;
+export interface ToolReply { content: Array<{ type: "text"; text: string }>; isError?: boolean }

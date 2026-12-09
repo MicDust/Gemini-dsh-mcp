@@ -1,0 +1,9 @@
+﻿node_modules/
+dist/
+dist-test/
+release/
+.env
+data/
+logs/
+*.log
+gemini-code-1796633944933.md

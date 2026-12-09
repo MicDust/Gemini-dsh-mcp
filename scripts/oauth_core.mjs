@@ -1,0 +1,253 @@
+﻿import fs from "node:fs";
+import path from "node:path";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+
+const random = () => randomBytes(32).toString("base64url");
+export const hashToken = value => createHash("sha256").update(value).digest("hex");
+export const pkceChallenge = value => createHash("sha256").update(value).digest("base64url");
+export function constantSecretEqual(actual, expected) {
+  const valid = /^[a-f0-9]{64}$/i.test(actual) && /^[a-f0-9]{64}$/i.test(expected);
+  const a = /^[a-f0-9]{64}$/i.test(actual) ? Buffer.from(actual, "hex") : Buffer.alloc(32);
+  const b = /^[a-f0-9]{64}$/i.test(expected) ? Buffer.from(expected, "hex") : Buffer.alloc(32);
+  return timingSafeEqual(a, b) && valid;
+}
+export function bearerExposureDenied(headers) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+  if (["tailscale-user-login", "tailscale-user-name", "tailscale-headers-info", "x-forwarded-for", "x-forwarded-host", "forwarded"].some(key => Object.hasOwn(lower, key))) return true;
+  return !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i.test(lower.host || "");
+}
+export function validateAuthorization(params, client, settings, probe = false) {
+  if (!client || params.client_id !== client.client_id) return "客户端不存在。";
+  if (params.response_type !== "code") return "仅支持授权码流程。";
+  if (params.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(params.code_challenge || "")) return "必须使用 PKCE S256。";
+  if (!params.state || params.state.length > 2048) return "缺少或超长的 OAuth state。";
+  if ((!client.redirect_uris.includes(params.redirect_uri) && !(probe && client.preconfigured)) || !redirectAllowed(params.redirect_uri, settings, probe)) return "回调地址未精确注册或不在白名单。";
+  if (params.resource && params.resource !== settings.baseUrl + "/mcp") return "资源地址与当前 MCP 不一致。";
+  return undefined;
+}
+function redirectAllowed(uri, settings, probe) {
+  try {
+    const url = new URL(uri);
+    if (url.protocol !== "https:" || url.username || url.password || url.hash || url.port) return false;
+    if (settings.allowedRedirectUris.includes(uri)) return true;
+    if (/^https:\/\/oauth-redirect(?:-(?:sandbox|test))?\.googleusercontent\.com\/(?:r|a)\/user_bound_custom-mcp-[a-f0-9]{16,64}$/.test(uri)) return true;
+    if (!probe) return false;
+    return ["googleusercontent.com", "google.com", "googleapis.com"].some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
+  } catch { return false; }
+}
+export function requestOriginAllowed(headers, authMode, baseUrl, method, pathname) {
+  const origin = headers.origin;
+  if (!origin) return true;
+  const isLocal = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin);
+  if (authMode === "bearer") return isLocal;
+  // GET 发现与授权页跳转无副作用，允许来自 Gemini 网页端的跨站导航。
+  if (method === "GET" && (pathname === "/oauth/authorize" || pathname.startsWith("/.well-known/"))) return true;
+  // 表单提交由 SameSite=Lax Cookie、一次性 CSRF 与 256 位审批密钥三重保护；兼容浏览器在隐私策略下发送的 Origin: null，拦截显式跨站域名。
+  if (pathname === "/oauth/authorize") return origin === baseUrl || isLocal || origin === "null";
+  return origin === baseUrl || isLocal || origin === "https://gemini.google.com";
+}
+const htmlEscape = value => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+function reply(status, body, headers = {}) {
+  return { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) };
+}
+function failure(status, error, description) {
+  console.warn(`[OAuth ${status}] ${error}: ${description}`);
+  return reply(status, { error, error_description: description });
+}
+function atomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = file + "." + randomUUID() + ".tmp";
+  try { fs.writeFileSync(temporary, "\uFEFF" + JSON.stringify(value, null, 2), { mode: 0o600, flag: "wx" }); fs.renameSync(temporary, file); }
+  finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+}
+function readList(file) {
+  if (!fs.existsSync(file)) return [];
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  if (!Array.isArray(parsed)) throw new Error("凭据索引格式无效，已拒绝鉴权。");
+  return parsed;
+}
+// OAuth 状态由单个实例持有；同步原子落盘使轮换消费与签发之间没有异步竞态。
+export class OAuthCore {
+  constructor(options) {
+    this.options = options;
+    this.pending = new Map();
+    this.codes = new Map();
+    this.approvalBusy = false;
+    this.failureCount = 0;
+    this.closed = false;
+    this.tokenSignature = "";
+    this.tokens = [];
+    this.waiters = new Set();
+  }
+  settings() {
+    const settings = this.options.getSettings();
+    if (!/^[a-f0-9]{64}$/i.test(settings.adminSecret) || !settings.baseUrl || new URL(settings.baseUrl).protocol !== "https:") throw new Error("OAuth 必须配置 HTTPS 公网地址与 32 字节审批密钥。");
+    return settings;
+  }
+  get tokenFile() { return path.join(this.options.dataDir, "tokens.json"); }
+  get clientFile() { return path.join(this.options.dataDir, "clients.json"); }
+  now() { return this.options.now ? this.options.now() : Date.now(); }
+  clients(settings) {
+    const dynamic = readList(this.clientFile);
+    if (!settings.clientId) return dynamic;
+    return [...dynamic, { client_id: settings.clientId, client_secret_hash: hashToken(settings.clientSecret), redirect_uris: settings.allowedRedirectUris, token_endpoint_auth_method: "client_secret", preconfigured: true, client_name: "预配置客户端" }];
+  }
+  refreshTokens() {
+    try {
+      const stat = fs.statSync(this.tokenFile);
+      const signature = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
+      if (signature !== this.tokenSignature) { this.tokens = readList(this.tokenFile); this.tokenSignature = signature; }
+    } catch (error) {
+      this.tokens = []; this.tokenSignature = "";
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  persistTokens(records) {
+    atomic(this.tokenFile, records); this.tokenSignature = ""; this.refreshTokens();
+  }
+  authorizeBearer(authorization) {
+    if (this.closed || !/^Bearer [A-Za-z0-9._~+/=-]+$/i.test(authorization || "")) return false;
+    this.refreshTokens();
+    const hash = hashToken(authorization.slice(7));
+    return this.tokens.some(token => token.access_hash === hash && token.access_expires_at > this.now());
+  }
+  prune() {
+    const now = this.now();
+    for (const [key, value] of this.pending) if (value.expiresAt <= now) this.pending.delete(key);
+    for (const [key, value] of this.codes) if (value.expiresAt <= now) this.codes.delete(key);
+  }
+  async delay(milliseconds) {
+    if (this.options.sleep) return this.options.sleep(milliseconds);
+    await new Promise(resolve => {
+      const done = () => { clearTimeout(timer); this.waiters.delete(done); resolve(); };
+      const timer = setTimeout(done, milliseconds);
+      this.waiters.add(done);
+    });
+  }
+  issueForm(params, clientName, errorBanner = "") {
+    const csrf = random(), cookie = random(), key = hashToken(csrf), cookieName = "bridge_approval_" + key.slice(0, 16);
+    this.pending.set(key, { params, clientName, cookieName, cookieHash: hashToken(cookie), expiresAt: this.now() + 300_000 });
+    const notice = errorBanner ? `<p style="color:#b91c1c;background:#fef2f2;padding:10px 12px;border-radius:6px;border:1px solid #fecaca;"><strong>${htmlEscape(errorBanner)}</strong></p>` : "";
+    const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权本机桥接</title><body style="font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.6;"><main><h1>允许 Gemini 访问本机桥接？</h1>${notice}<p>客户端：${htmlEscape(clientName)}</p><p>精确回调地址：<strong style="word-break:break-all;">${htmlEscape(params.redirect_uri)}</strong></p><p>请输入本机 <code>.env</code> 中 <code>ADMIN_APPROVAL_SECRET=</code> 后的 64 位字符（首尾空格会自动忽略）。不要把该密钥发给客户端或写入聊天。</p><form method="post" action="/oauth/authorize"><input type="hidden" name="csrf" value="${csrf}"><label>审批密钥 <input name="approval_secret" type="password" autocomplete="off" maxlength="96" required style="width:100%;padding:8px;margin:8px 0 14px;"></label><button type="submit" style="padding:8px 18px;cursor:pointer;">确认授权</button></form></main></body></html>`;
+    return { html, cookieHeader: `${cookieName}=${cookie}; Path=/oauth/authorize; HttpOnly; Secure; SameSite=Lax; Max-Age=300` };
+  }
+  htmlReply(status, html, extraHeaders = {}) {
+    return reply(status, html, { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", "referrer-policy": "same-origin", ...extraHeaders });
+  }
+  issue(clientId, previous, requestedScope) {
+    const settings = this.settings();
+    this.refreshTokens();
+    if (previous && !this.tokens.some(token => token.refresh_hash === previous.refresh_hash && token.client_id === clientId)) return failure(400, "invalid_grant", "刷新令牌已被吊销，请重新授权。");
+    const now = this.now();
+    const records = this.tokens.filter(token => token.refresh_expires_at > now && token.refresh_hash !== previous?.refresh_hash);
+    if (records.length >= 128) return failure(429, "temporarily_unavailable", "有效连接数量达到上限，请先吊销不用的连接。");
+    const accessToken = random(), refreshToken = random();
+    const expiresIn = Math.floor(settings.accessTokenTtlHours * 3600);
+    const scope = typeof requestedScope === "string" && requestedScope.trim() ? requestedScope.trim() : "mcp:tools";
+    records.push({ access_hash: hashToken(accessToken), refresh_hash: hashToken(refreshToken), access_expires_at: now + expiresIn * 1000, refresh_expires_at: now + 90 * 24 * 3600 * 1000, client_id: clientId, scope, created_at: now });
+    this.persistTokens(records);
+    return reply(200, { access_token: accessToken, refresh_token: refreshToken, token_type: "Bearer", expires_in: expiresIn, scope });
+  }
+  async handle(request) {
+    if (this.closed) return failure(503, "temporarily_unavailable", "授权服务正在关闭。");
+    this.prune();
+    const settings = this.settings(), url = new URL(request.url, settings.baseUrl), route = url.pathname;
+    if (request.method === "GET" && ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"].includes(route)) return reply(200, { resource: settings.baseUrl + "/mcp", authorization_servers: [settings.baseUrl], bearer_methods_supported: ["header"], scopes_supported: ["mcp:tools"] });
+    if (request.method === "GET" && route === "/.well-known/oauth-authorization-server") return reply(200, { issuer: settings.baseUrl, authorization_endpoint: settings.baseUrl + "/oauth/authorize", token_endpoint: settings.baseUrl + "/oauth/token", registration_endpoint: settings.baseUrl + "/oauth/register", response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"], scopes_supported: ["mcp:tools"] });
+    if (request.method === "POST" && route === "/oauth/register") {
+      if (!settings.allowDynamicRegistration) return failure(403, "registration_disabled", "动态注册已关闭。");
+      const body = request.body || {};
+      if (!Array.isArray(body.redirect_uris) || !body.redirect_uris.length || body.redirect_uris.length > 8 || !body.redirect_uris.every(uri => typeof uri === "string" && redirectAllowed(uri, settings, this.options.probe))) return failure(400, "invalid_redirect_uri", "必须提供白名单内的精确 HTTPS 回调地址；探针只接受 Google 域名后缀。");
+      const method = body.token_endpoint_auth_method || "none";
+      if (!["none", "client_secret_post", "client_secret_basic"].includes(method)) return failure(400, "invalid_client_metadata", "不支持该客户端认证方式。");
+      const clients = readList(this.clientFile);
+      if (clients.length >= 32) return failure(429, "registration_limit", "动态客户端已达到 32 个上限。");
+      const secret = random(), id = random();
+      const name = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : "未命名客户端";
+      clients.push({ client_id: id, client_secret_hash: method === "none" ? undefined : hashToken(secret), redirect_uris: body.redirect_uris, client_name: name, token_endpoint_auth_method: method, created_at: this.now() });
+      atomic(this.clientFile, clients);
+      this.options.onRegistration?.({ redirect_uris: body.redirect_uris, client_name: name });
+      return reply(201, { client_id: id, ...(method === "none" ? {} : { client_secret: secret, client_secret_expires_at: 0 }), client_name: name, redirect_uris: body.redirect_uris, token_endpoint_auth_method: method, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+    }
+    if (request.method === "GET" && route === "/oauth/authorize") {
+      const params = Object.fromEntries(url.searchParams);
+      if ([...url.searchParams.keys()].some(key => url.searchParams.getAll(key).length > 1)) return failure(400, "invalid_request", "授权参数不可重复。");
+      const client = this.clients(settings).find(item => item.client_id === params.client_id);
+      const invalid = validateAuthorization(params, client, settings, this.options.probe);
+      if (invalid) return failure(400, "invalid_request", invalid);
+      if (this.pending.size >= 128 || [...this.pending.values()].filter(item => item.params.client_id === params.client_id).length >= 16) return failure(429, "temporarily_unavailable", "待审批表单数量达到限额，请稍后重试。");
+      this.options.onRedirect?.(params.redirect_uri);
+      const issued = this.issueForm(params, client.client_name);
+      return this.htmlReply(200, issued.html, { "set-cookie": issued.cookieHeader });
+    }
+    if (request.method === "POST" && route === "/oauth/authorize") {
+      const body = request.body || {}, key = hashToken(String(body.csrf || "").trim()), pending = this.pending.get(key);
+      if (!pending || pending.expiresAt <= this.now()) {
+        return this.htmlReply(400, "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>表单已过期</title><body style=\"font-family:system-ui,sans-serif;max-width:540px;margin:40px auto;padding:0 16px;line-height:1.6;\"><h1>该授权页面已使用或已过期</h1><p>在已提交过的页面直接刷新不会生成新的授权请求。请关闭此标签页，回到 <strong>Gemini 桌面端 → 自定义 → 关联应用 → 创建自定义应用</strong> 重新点击一次关联即可。</p></body></html>");
+      }
+      const cookieMatch = new RegExp(`(?:^|;\\s*)${pending.cookieName}=([^;]+)`).exec(request.headers.cookie || "");
+      if (cookieMatch && hashToken(cookieMatch[1]) !== pending.cookieHash) {
+        return this.htmlReply(400, "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>校验不匹配</title><body style=\"font-family:system-ui,sans-serif;max-width:540px;margin:40px auto;padding:0 16px;line-height:1.6;\"><h1>浏览器会话校验不匹配</h1><p>请关闭此标签页，回到 Gemini 桌面端重新发起一次关联。</p></body></html>");
+      }
+      if (this.approvalBusy) return failure(429, "temporarily_unavailable", "另一项审批正在处理，请稍后重新提交。");
+      this.pending.delete(key); this.approvalBusy = true;
+      try {
+        if (!constantSecretEqual(String(body.approval_secret || "").trim(), settings.adminSecret)) {
+          this.failureCount++;
+          await this.delay(Math.min(15_000, 1000 * 2 ** Math.min(this.failureCount - 1, 4)));
+          if (!this.closed && this.pending.size < 128) {
+            const retry = this.issueForm(pending.params, pending.clientName, "审批密钥不正确，请重新复制 .env 中 ADMIN_APPROVAL_SECRET= 后的 64 位十六进制字符重试。");
+            return this.htmlReply(403, retry.html, { "set-cookie": retry.cookieHeader });
+          }
+          return failure(403, "access_denied", "审批密钥错误，请重新打开授权页面后重试；账号不会被永久锁定。");
+        }
+        if (this.closed) return failure(503, "temporarily_unavailable", "授权服务正在关闭。");
+        this.failureCount = 0;
+        const client = this.clients(this.settings()).find(item => item.client_id === pending.params.client_id);
+        const invalid = validateAuthorization(pending.params, client, this.settings(), this.options.probe);
+        if (invalid) return failure(400, "invalid_request", invalid);
+        const code = random();
+        if (this.codes.size >= 128) return failure(429, "temporarily_unavailable", "待兑换授权码达到限额，请稍后重试。");
+        this.codes.set(hashToken(code), { ...pending.params, expiresAt: this.now() + 300_000 });
+        const redirect = new URL(pending.params.redirect_uri);
+        redirect.searchParams.set("code", code); redirect.searchParams.set("state", pending.params.state);
+        return reply(302, "", { location: redirect.toString(), "set-cookie": `${pending.cookieName}=; Path=/oauth/authorize; HttpOnly; Secure; SameSite=Lax; Max-Age=0` });
+      } finally { this.approvalBusy = false; }
+    }
+    if (request.method === "POST" && route === "/oauth/token") {
+      const body = request.body || {};
+      let clientId = body.client_id, secret = body.client_secret;
+      let basic = false;
+      if (/^Basic /i.test(request.headers.authorization || "")) {
+        basic = true;
+        const decoded = Buffer.from(request.headers.authorization.slice(6), "base64").toString("utf8"), split = decoded.indexOf(":");
+        if (split < 0) return failure(401, "invalid_client", "客户端凭据格式无效。");
+        try { clientId = decodeURIComponent(decoded.slice(0, split)); secret = decodeURIComponent(decoded.slice(split + 1)); }
+        catch { return failure(401, "invalid_client", "客户端凭据编码无效。"); }
+      }
+      const client = this.clients(settings).find(item => item.client_id === clientId);
+      if (!client) return failure(401, "invalid_client", "客户端不存在。");
+      const method = client.token_endpoint_auth_method;
+      // Google DCR 注册时声明 client_secret_post，实际换票可能改发 Authorization: Basic；对所有机密客户端同时兼容两种标准传参并恒定时间核对哈希。
+      if (method !== "none" && (!client.client_secret_hash || !secret || !timingSafeEqual(Buffer.from(hashToken(String(secret)), "hex"), Buffer.from(client.client_secret_hash, "hex")))) return failure(401, "invalid_client", "客户端凭据无效。");
+      if (body.grant_type === "authorization_code") {
+        const key = hashToken(String(body.code || "")), code = this.codes.get(key);
+        if (!code || code.expiresAt <= this.now() || code.client_id !== clientId || code.redirect_uri !== body.redirect_uri || !redirectAllowed(code.redirect_uri, settings, this.options.probe) || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "") || pkceChallenge(body.code_verifier) !== code.code_challenge) return failure(400, "invalid_grant", "授权码、回调地址或 PKCE 校验无效。");
+        this.codes.delete(key);
+        return this.issue(clientId, undefined, code.scope);
+      }
+      if (body.grant_type === "refresh_token") {
+        this.refreshTokens();
+        const previous = this.tokens.find(token => token.refresh_hash === hashToken(String(body.refresh_token || "")) && token.client_id === clientId && token.refresh_expires_at > this.now());
+        if (!previous) return failure(400, "invalid_grant", "刷新令牌无效、已过期或已轮换。");
+        return this.issue(clientId, previous, previous.scope);
+      }
+      return failure(400, "unsupported_grant_type", "仅支持授权码与刷新令牌。");
+    }
+    return failure(404, "not_found", "接口不存在或请求方法不支持。");
+  }
+  dispose() {
+    this.closed = true; this.pending.clear(); this.codes.clear(); this.tokens = [];
+    for (const done of [...this.waiters]) done();
+  }
+}
