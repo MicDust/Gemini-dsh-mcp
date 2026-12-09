@@ -342,7 +342,8 @@ test("技能 frontmatter 严格语法、调用策略兼容数字，别名炸弹�
 
 test("技能列表与长正文分页，加载剥离元数据、适配提示及入口统一脱敏", async t => {
   const { config, userDir, api } = skillFixture(t);
-  for (let i = 0; i < 180; i++) {
+  const bulkSkillCount = Math.max(180, Math.ceil(MAX_OUTPUT_BYTES * 1.5 / 450));
+  for (let i = 0; i < bulkSkillCount; i++) {
     const name = `bulk-${String(i).padStart(3, "0")}`, dir = writeSkill(userDir, name);
     fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${"说明 ".repeat(120)}\n---\n正文\n`);
   }
@@ -351,7 +352,7 @@ test("技能列表与长正文分页，加载剥离元数据、适配提示及�
   assert.ok(Buffer.byteLength(first) <= MAX_OUTPUT_BYTES); assert.ok(Buffer.byteLength(second) <= MAX_OUTPUT_BYTES);
   const descriptionLine = first.split("\n").find(line => line.startsWith("- bulk-"))!;
   assert.ok(Array.from(descriptionLine.split("：")[1]).length <= 200);
-  const dir = writeSkill(userDir, "long", "whenToUse: 写代码\n", `api_key: xxxxxxxx\n${"长正文\n".repeat(9000)}末尾正文`);
+  const dir = writeSkill(userDir, "long", "whenToUse: 写代码\n", `api_key: xxxxxxxx\n${"长正文\n".repeat(Math.ceil(MAX_OUTPUT_BYTES * 1.5 / Buffer.byteLength("长正文\n")))}末尾正文`);
   const loaded = await skillReply(api, { action: "load", name: "long", page: 1 });
   assert.match(loaded, /技能名称：long/); assert.ok(loaded.includes(fs.realpathSync.native(dir).replace(/\\/g, "/")));
   assert.match(loaded, /适用场景：写代码/); assert.match(loaded, /dsh_inspect \/ dsh_edit \/ dsh_pwsh/);
@@ -397,7 +398,7 @@ test("技能附属文本读取路径、类型、大小、二进制守卫与分�
   for (const file of [".env", "my-secret.txt"]) { fs.writeFileSync(path.join(dir, file), "敏感内容"); await call(file, "FILE_BLOCKED"); }
   fs.writeFileSync(path.join(dir, "binary.bin"), Buffer.from([65, 0, 66])); await call("binary.bin", "SKILL_FILE_BINARY");
   fs.writeFileSync(path.join(dir, "large.txt"), Buffer.alloc(MAX_SKILL_FILE_BYTES + 1, 65)); await call("large.txt", "SKILL_FILE_TOO_LARGE");
-  fs.writeFileSync(path.join(dir, "paged.md"), "参考长文本\n".repeat(6000));
+  fs.writeFileSync(path.join(dir, "paged.md"), "参考长文本\n".repeat(Math.ceil(MAX_OUTPUT_BYTES * 1.5 / Buffer.byteLength("参考长文本\n"))));
   assert.match(await skillReply(api, { action: "read_file", name: "reader", file_path: "paged.md", page: 2 }), /第 2\//);
   assert.throws(() => readSkillFile(config, { name: "reader", file_path: "" }), { code: "PATH_INVALID" });
   assert.throws(() => readSkillFile(config, { name: "unknown", file_path: "x" }), { code: "SKILL_NOT_FOUND" });
@@ -592,7 +593,7 @@ test("三帧 Zstd、撕裂尾帧、版本去重、真实用户过滤、范围与
   assert.equal(reader.listSessions({ ...config, allowed_workspaces: [], security: { ...config.security, history_scope: "all" } }).length, 1);
 });
 test("UTF-8 返回上限、按页重组与审计摘要不保留内容和命令", () => {
-  const text = "中文😀内容\n".repeat(10000), capped = capOutput(text);
+  const text = "中文😀内容\n".repeat(Math.ceil(MAX_OUTPUT_BYTES * 2 / Buffer.byteLength("中文😀内容\n"))), capped = capOutput(text);
   assert.ok(Buffer.byteLength(capped) <= MAX_OUTPUT_BYTES); assert.doesNotMatch(capped, /�/);
   for (let page = 1; page <= 5; page++) assert.ok(Buffer.byteLength(paginate(text, page, "继续下一页")) <= MAX_OUTPUT_BYTES);
   const summary = JSON.stringify(summarizeArguments({ content: "正文秘密", command: "命令秘密", token: "令牌秘密", ops: [{ kind: "write", file_path: "x.ts", content: "正文秘密", new_string: "替换秘密" }, { kind: "delete", file_path: "tmp", recursive: true }] }));
@@ -736,7 +737,7 @@ test("原地先读后改、首次失败清理条目、版本失效及持久 tain
 });
 test("原地 review 展示修改和新建 diff、过滤反斜杠路径、分页且不泄漏备份路径", async t => {
   const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config); fs.writeFileSync(path.join(root, "hello.txt"), "旧文本\n-- 旧头\n");
-  await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "旧文本\n-- 旧头", new_string: "新文本\n++ 新头" }, { kind: "write", file_path: "sub/new.txt", content: "新增内容\n" }, { kind: "write", file_path: "pages.txt", content: "分页内容\n".repeat(5000) }]);
+  await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "旧文本\n-- 旧头", new_string: "新文本\n++ 新头" }, { kind: "write", file_path: "sub/new.txt", content: "新增内容\n" }, { kind: "write", file_path: "pages.txt", content: "分页内容\n".repeat(Math.ceil(MAX_OUTPUT_BYTES * 1.5 / Buffer.byteLength("分页内容\n"))) }]);
   const task = inPlace(api.manager.list()[0]);
   const modified = textOf(await api.bridge.call("dsh_review", { task_id: task.id, file_path: "hello.txt" }));
   assert.match(modified, /--- a\/hello.txt/); assert.match(modified, /\+新文本/); assert.ok(!modified.includes(task.backupDir)); assert.ok(!modified.includes(root)); assert.doesNotMatch(modified, /blobs\/|0001.bin/);
@@ -1487,4 +1488,31 @@ test("dsh_pwsh 等待期间同工作区免任务 dsh_inspect 不阻塞且先行�
   assert.ok(!pwshReply.isError, textOf(pwshReply));
   assert.equal(textOf(pwshReply), "命令结束");
   await api.bridge.dispose();
+});
+test("read 底层参数错误翻译为明确提示且不泄露本机路径", async t => {
+  const base = configFor(temporary(t)), root = base.allowed_workspaces[0], api = services(base);
+  fs.writeFileSync(path.join(root, "sample.txt"), "行1\n");
+  let mode: "limit" | "range" | "positive" = "limit";
+  api.mock.ctx.tools.execute = async () => {
+    if (mode === "limit") return { isError: true, error: { message: "limit must be less than or equal to 10000" }, content: [] };
+    if (mode === "positive") return { isError: true, error: { message: "offset must be a positive integer" }, content: [] };
+    return { isError: true, error: { message: 'offset 5000 is out of range for "C:/x/y.py" (3146 lines)' }, content: [] };
+  };
+
+  const limitReply = await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "sample.txt", limit: 10000 }] });
+  assert.equal(limitReply.isError, true);
+  assert.match(textOf(limitReply), /READ_LIMIT_EXCEEDED/);
+  assert.match(textOf(limitReply), /不能超过 10000 行/);
+
+  mode = "range";
+  const rangeReply = await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "sample.txt", offset: 5000 }] });
+  assert.equal(rangeReply.isError, true);
+  assert.match(textOf(rangeReply), /READ_OFFSET_OUT_OF_RANGE/);
+  assert.match(textOf(rangeReply), /offset 5000 超出文件总行数/);
+  assert.ok(!textOf(rangeReply).includes("C:/x/y.py"));
+
+  mode = "positive";
+  const posReply = await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "sample.txt" }] });
+  assert.equal(posReply.isError, true);
+  assert.match(textOf(posReply), /ARGUMENT_INVALID/);
 });

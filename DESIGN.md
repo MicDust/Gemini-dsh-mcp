@@ -19,7 +19,7 @@
 | **写代码安全** | 笼统创建分支或子进程黑盒写入 | **两档权限 + 双模式**：Git 根目录外部 Worktree 隔离并安全代提交；普通/无提交目录修改或删除前备份文件与原目录结构，冲突预检后恢复内容及空目录 |
 | **命令执行边界** | 误以为沙盒能防一切读取 | 如实对齐 Windows `WRITE_RESTRICTED` 物理边界：**默认关闭远程命令执行（`enable_pwsh: false`）**，按需分档开启 |
 | **历史会话互通** | 不支持 | 兼容读取 `~/.dsh/sessions` 全部版本（`v0~v3` 走原生接口，`v4+` 走 Node 24 内置 `zlib.zstdDecompressSync`） |
-| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **7 个核心工具**：只读免开任务，首次编辑自动分流并返回 task_id，最多十六项操作、48KB 分页 |
+| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **7 个核心工具**：只读免开任务，首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
 
 ---
 
@@ -162,7 +162,7 @@ oauth:
 
 ## 5. 精简高效的 MCP 工具契约（7 个核心工具 + 2 个可选命令工具）
 
-为适配 Gemini 云端模型特点，去掉所有嵌套联合类型数组，全部采用**扁平字段 + 48KB 单次响应上限 + 自动任务管理**：
+为适配 Gemini 云端模型特点，去掉所有嵌套联合类型数组，全部采用**扁平字段 + 96KB 单次响应上限 + 自动任务管理**：
 
 ### 核心工具（默认 7 个，skills.enabled 可隐藏技能工具）
 
@@ -170,8 +170,8 @@ oauth:
    - 每项返回 `workspace`、`access`、`access_label`、`git`（none/unborn/root/inside/unknown）、`edit_mode`（none/worktree/in-place-backup/unavailable）、`pwsh_available`；root 额外返回 branch/clean，单目录异常写 note。活跃任务含 task_id/workspace/mode/label/status，仅 Worktree 有 branch；移出白名单只提示暂停计数，配置损坏返回 config_warning，空名单提供两档示例。
 
 2. `dsh_inspect(workspace: string, ops: Array<{ kind: "glob" | "grep" | "read", pattern?: string, file_path?: string, include?: string, offset?: number, limit?: number }>, task_id?: string)`（只读）
-   - **免开任务直接探索**：传 `workspace` 即可在一次请求里批量执行最多 16 步找文件（`glob`）、搜代码（`grep`）或分页读文件（`read`）。
-   - 传 `task_id` 时，Worktree 读取隔离目录，原地任务读取原目录，均使用同一任务 Agent 登记“先读后改”版本；切回只读仍可读取。总输出不超过 `48KB` 且单批耗时预算 `25 秒`，超限提示下一批起点。
+   - **免开任务直接探索**：传 `workspace` 即可在一次请求里批量执行最多 16 步找文件（`glob`）、搜代码（`grep`）或分页读文件（`read`）。单次 `read` 由 `bridge.patch.yml` 中 `tool-fs` 的 `readLimit: 10000` 和 `readMaxBytes: 80KB` 控制，超出时返回 `offset` 续读提示。
+   - 传 `task_id` 时，Worktree 读取隔离目录，原地任务读取原目录，均使用同一任务 Agent 登记“先读后改”版本；切回只读仍可读取。总输出不超过 `96KB` 且单批耗时预算 `25 秒`，超限提示下一批起点。
 
 3. `dsh_edit(workspace: string, ops: Array<{ kind: "edit" | "write" | "delete", file_path: string, old_string?: string, new_string?: string, content?: string, replace_all?: boolean, recursive?: boolean }>, task_id?: string, label?: string)`（可写目录编辑与删除）
    - 先检查配置熔断、目录可写、任务归属、所有操作字段与目标文件可写，再创建/复用任务。Git root 自动建立外部 Worktree，none/unborn 创建原地备份任务；inside/unknown 拒绝。回复首部明确 task_id 与模式，部分失败仍保留该首部供续用。最多 32 个活跃任务，原地任务同目录及父子目录互斥（含收尾中）。
@@ -179,7 +179,7 @@ oauth:
    - **逐项生效与回报**：`edit` / `write` 沿用原生工具与字段容忍度；仅 `delete` 支持 recursive，且不得携带 content/old_string/new_string/replace_all。宿主级 delete 非空目录须显式 recursive: true；根路径在建任务前拒绝，不留下孤立任务。删除前检查同任务及父子工作区所有句柄的 running/stopping 作业；原地 Git 探测返回后再次检查。成功返回文件/目录类型和删除计数；执行阶段失败可能部分生效，按磁盘结果保留可回滚记录，不承诺跨文件事务。
 
 4. `dsh_review(task_id: string, file_path?: string, page: number = 1)`（只读）
-   - 查看隔离 Worktree 中的完整变更状态（含已修改文件与**新增未跟踪文件**）：第一页优先返回文件变更统计清单（`git status` + `diff --stat`）与前部 Unified Diff，可通过 `file_path` 或 `page` 按页细看，单页不超过 `48KB`。
+   - 查看隔离 Worktree 中的完整变更状态（含已修改文件与**新增未跟踪文件**）：第一页优先返回文件变更统计清单（`git status` + `diff --stat`）与前部 Unified Diff，可通过 `file_path` 或 `page` 按页细看，单页不超过 `96KB`。
    - Worktree 的跟踪补丁用 `--diff-filter=d` 排除删除正文，避免超大删除 diff 超过 Git 缓冲上限；完整 D 清单、删除数量和 diff --stat 仍保留。Git 不跟踪空目录，隔离副本删除空目录只返回即时计数，主工作区不变。
    - 原地任务按清单显示 M/A/无变化/D 与外部改动；文本修改用安全 git diff --no-index 并将头部路径重写为 a/b 相对路径，新文件复用 newFileHunk。任一侧大于 4 MiB 或含空字节只输出摘要；敏感路径/链接隐藏内容，显式敏感 file_path 报 FILE_BLOCKED；Windows 过滤不区分大小写并支持反斜杠。
    - 主动删除原文件使用校验过的原始 blob 生成 deletedFileHunk，超过 4 MiB、含空字节或超过 256 KiB 的文本仅摘要；任务新建后删除显示无变化，外部删除仍明确警告。removedDirs 展示 `D 路径/（已删除目录）`，路径过滤支持目录子树，敏感与链接路径隐藏。
@@ -197,7 +197,7 @@ oauth:
    - `skills` 可选块默认 `{ enabled: true, user_dir: "~/.agents/skills", workspace_skills: true }`，路径展开为绝对路径且不要求目录存在；快照冻结，enabled 关闭后隐藏工具并返回 SKILLS_DISABLED。关闭工作区扫描仍必须验证传入的 workspace。配置热加载失败只熔断写入与命令，技能读取沿用旧快照。
    - 用户技能根在配置及扫描时校验禁入目录，禁止 `.claude/.codex/.dsh`、主目录、磁盘根与桥接项目；工作区入口两级、单技能目录、SKILL.md 和附属文件逐层校验真实路径，拒绝软链/目录联接逃逸。工作区文件额外经过 assertFileAllowed；敏感规则检查输入及物理相对路径。
    - frontmatter 对齐 dsh 文件技能：严格起止 `---`、BOM/CRLF 兼容、YAML maxAliasCount=32、合法 name 与 description，兼容三种 whenToUse 键；仅支持 disable-model-invocation 策略（布尔或 0/1），旧调用策略键无效。禁止模型调用的技能不列出、也不可加载或读取附属文件。
-   - SKILL.md 上限 256KB，文本读取先检查前 8KB 空字节；附属文件上限 1MB，清单最多递归三层、展示 60 项并注明省略数。隐藏目录、敏感文件与外部链接不入清单。目录残留和隐藏/禁用条目静默忽略，异常最多展示前 5 条无正文摘要；完整文本先脱敏再做 48KB 分页，避免凭据跨页切断后漏脱敏，ToolBridge 出口继续统一脱敏。工作区技能附不受信任内容提示；审计只记 name/action/page 等安全摘要，不记 query 或正文。
+   - SKILL.md 上限 256KB，文本读取先检查前 8KB 空字节；附属文件上限 1MB，清单最多递归三层、展示 60 项并注明省略数。隐藏目录、敏感文件与外部链接不入清单。目录残留和隐藏/禁用条目静默忽略，异常最多展示前 5 条无正文摘要；完整文本先脱敏再做 96KB 分页，避免凭据跨页切断后漏脱敏，ToolBridge 出口继续统一脱敏。工作区技能附不受信任内容提示；审计只记 name/action/page 等安全摘要，不记 query 或正文。
 
 ### 可选命令工具（2 个，任一档位 `enable_pwsh: true` 时注册；技能默认开启时总计 9 个）
 
@@ -226,7 +226,7 @@ gemini-dsh-bridge\
 │   ├── worktree_manager.ts    # 双模式任务与恢复、Git 探测、安全 --git-dir、宿主代提交
 │   ├── in_place_backup.ts    # 文件备份、目录恢复、删除对账、差异审阅和冲突回滚
 │   ├── safe_delete.ts         # 双模式共用的子树预检、节点即时重检与自底向上删除
-│   ├── tool_bridge.ts         # 7(+2) 个 MCP 工具编排、48KB 分页截断、分键并发锁、超时转后台与 ctx.tools / ctx.jobs 适配
+│   ├── tool_bridge.ts         # 7(+2) 个 MCP 工具编排、96KB 分页截断、分键并发锁、超时转后台与 ctx.tools / ctx.jobs 适配
 │   ├── skill_reader.ts        # .agents/skills 只读发现、正文与附属文本读取、路径守卫
 │   ├── history_reader.ts      # sessionPersistence (v0~v3) + Node 24 zlib zstd (v4+) 历史读取与脱敏
 │   ├── oauth.ts               # OAuth 2.1 (RFC 9728/8414 + PKCE S256 + 精确回调 + 指数退避 + 哈希存储)

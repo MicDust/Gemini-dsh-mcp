@@ -174,3 +174,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 10. **坑 10：Google DCR 注册声明 `client_secret_post`，换票却改发 `Authorization: Basic`（以及 MCP SDK `Accept` 头 `406` 拦截）**
     - **现象**：跳回 Google 后 Gemini 提示 `必须关联账号才能使用此自定义应用。请重试。`，且 `data/tokens.json` 未生成。
     - **机制**：Google 在 `/oauth/register` 声明 `token_endpoint_auth_method: "client_secret_post"`，但调用 `POST /oauth/token` 换票时实际发送的是 `Authorization: Basic base64(client_id:client_secret)`！`scripts/oauth_core.mjs` 已对所有机密客户端同时兼容 `Basic` 头与表单传参并恒定时间校验哈希。此外，`@modelcontextprotocol/sdk` 的 `StreamableHTTPServerTransport` 即使开启 `enableJsonResponse: true` 仍强制检查 `Accept` 同时含 `application/json` 与 `text/event-stream`，`src/http_server.ts` 已在入口自动补齐缺省 `Accept` 并放行 JSON-RPC 批量数组。
+
+11. **坑 11：`dsh` 自带 `read` 默认上限 2000 行 / 50KB 导致超限报 `DSH_TOOL_FAILED`**
+    - **现象**：调用 `dsh_inspect` 的 `read` 时，若传入 `limit > 2000` 或文件较大，底层 `@deepseek-ai/dsh-tool-fs` 直接抛 `limit must be less than or equal to 2000`，默认单次也最多返回 50KB 原始字节（`readMaxBytes`），未到达桥接层 96KB 上限就提前截断或报错。
+    - **机制**：已在 `config/bridge.patch.yml` 为 `tool-fs` 配置 `readLimit: 10000` 与 `readMaxBytes: 81920`（80KB，加上行号前缀后不超过 96KB 桥接上限），并在 `ToolBridge.unwrap` 中将参数校验错误翻译为明确的中文提示（如 `READ_LIMIT_EXCEEDED`、`READ_OFFSET_OUT_OF_RANGE`）。二次开发时**切勿删除** `bridge.patch.yml` 中的 `tool-fs` 配置段。

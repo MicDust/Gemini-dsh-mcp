@@ -68,6 +68,14 @@ export class ToolBridge {
     if (result.isError) {
       const code = result.error.info?.code || "DSH_TOOL_FAILED";
       if (code === "FS_NOT_OBSERVED" || code === "FS_STALE_VERSION") throw new BridgeError(code, `文件尚未在本任务读取或已发生变化（${code}）；请传当前 task_id 调用 dsh_inspect 读取最新内容后再修改。`);
+      // 只翻译参数类错误，其余错误不透传原文，以免泄露本机路径。
+      const message = result.error.message || "";
+      const limitMatch = /^limit must be less than or equal to (\d+)/.exec(message);
+      if (limitMatch) throw new BridgeError("READ_LIMIT_EXCEEDED", `read 的 limit 不能超过 ${limitMatch[1]} 行；省略 limit 即按上限读取，超出部分请用 offset 续读。`);
+      const positiveMatch = /^(offset|limit) must be a positive integer/.exec(message);
+      if (positiveMatch) throw new BridgeError("ARGUMENT_INVALID", `${positiveMatch[1]} 必须是正整数。`);
+      const rangeMatch = /^offset (\d+) is out of range/.exec(message);
+      if (rangeMatch) throw new BridgeError("READ_OFFSET_OUT_OF_RANGE", `offset ${rangeMatch[1]} 超出文件总行数。`);
       throw new BridgeError(code, `底层工具执行失败（${code}），请检查路径、输入内容和沙盒权限。`);
     }
     return result;

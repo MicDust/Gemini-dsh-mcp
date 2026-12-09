@@ -2,7 +2,7 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
-export const MAX_OUTPUT_BYTES = 48 * 1024;
+export const MAX_OUTPUT_BYTES = 96 * 1024;
 export class BridgeError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
 }

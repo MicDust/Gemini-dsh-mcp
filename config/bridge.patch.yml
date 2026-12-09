@@ -26,6 +26,10 @@
   disabled: true
 - id: session-checkpoint-policy
   disabled: true
+- id: tool-fs
+  config:
+    readLimit: 10000
+    readMaxBytes: 81920
 - insert:
     - id: gemini-bridge
       name: '../dist/plugin.js'
