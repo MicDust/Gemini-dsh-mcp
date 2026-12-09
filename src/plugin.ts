@@ -12,7 +12,7 @@ export async function apply(ctx: DshContext, _pluginConfig?: Record<string, unkn
   const config = loader.getConfigSnapshot();
   const detachController = ctx.jobs.attachController("gemini-bridge");
   const manager = new WorktreeManager(ctx, path.join(config.projectRoot, "data", "tasks.json"));
-  const bridge = new ToolBridge(ctx, manager, loader.getConfigSnapshot);
+  const bridge = new ToolBridge(ctx, manager, loader.getConfigSnapshot, loader.lastError);
   let httpServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
   let disposed = false;
   const dispose = async () => {

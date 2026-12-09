@@ -3,7 +3,7 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 ---
 # Gemini Desktop ↔ 本地 DSH 零额度 MCP 桥接服务
 
-让官方 **Google Gemini Desktop**（使用网页端 Gemini 订阅额度充当唯一思考大脑）通过 **OAuth 2.1 + Tailscale Funnel 免费 HTTPS** 安全驱动你本机的 **DeepSeek Harness (`dsh`)** 文件工具、外部 Git Worktree 代码写隔离沙盒与历史会话检索——**$0 额外费用，0 DeepSeek Token 消耗，无需配置任何大模型 API Key**。
+让官方 **Google Gemini Desktop**（使用网页端 Gemini 订阅额度充当唯一思考大脑）通过 **OAuth 2.1 + Tailscale Funnel 免费 HTTPS** 驱动本机 **DeepSeek Harness (`dsh`)** 文件工具与历史检索。工作区分为“可读可改”和“只读不改”：有提交的 Git 根目录使用外部 Worktree 隔离；普通目录或无提交仓库采用单文件备份后原地修改。**0 DeepSeek Token 消耗，无需配置大模型 API Key**。
 
 ---
 
@@ -22,8 +22,10 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 ## 核心特性
 
 - **0 额外开销 & 0 DeepSeek 额度**：Tailscale Personal 免费计划提供 `*.ts.net` 公网 HTTPS 与自动签发 TLS 证书；`config/bridge.patch.yml` 在独立 `gemini-bridge` profile 下彻底禁用全部 14 个大模型、联网、遥测、外部 MCP、任务唤醒和持久化插件，`dsh` 仅作为本地纯内存工具与沙盒运行时工作，绝不触碰你日常使用的 `desktop` profile。
-- **外部 Git Worktree 强写隔离**：所有文件修改自动隔离在主仓库外的 `%LOCALAPPDATA%\gemini-dsh-bridge\worktrees\task-<id>`（分支 `task/gemini-<id>`），绝不覆盖主工作区未提交代码；锁定主仓库真实 `gitdir` 并强制禁用 Git Hooks / `fsmonitor` / `diff.external`，防止篡改 `.git` 逃逸；验收 `keep` 仅生成独立快照提交而不自动合并主分支，`discard` 一键干净回滚。
-- **敏感路径与凭据双端拦截**：默认空白名单（`allowed_workspaces: []`），硬性禁入磁盘根目录、用户主目录、`~/.dsh`、`~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini` 与桥接自身目录；入参与搜索结果双端自动过滤 `.env`、`*.pem`、`*.key`、`.credentials.yaml`、`*secret*`、`.git/**`，审计日志仅记录元数据与耗时，绝不落盘文件正文或令牌。
+- **两档权限与双模式编辑**：`read_only` 只允许查阅；`read_write` 才能创建编辑任务，嵌套条目按最长路径匹配，同一路径只读优先。配置热加载失败时保留旧快照供读取，同时熔断编辑与命令。
+- **Git Worktree 隔离**：有提交的 Git 根目录修改隔离在外部 `task-<id>`（分支 `task/gemini-<id>`），主工作区不变；固定真实 `gitdir` 并禁用 Hooks / `fsmonitor` / `diff.external`。`keep` 生成快照分支且不自动合并，`discard` 清理隔离任务。
+- **单文件备份原地修改**：普通目录或无提交仓库的改动直接生效；首次触碰保存原始字节到外部 `inplace-<id>/blobs/`，后续不覆盖原始备份。`keep` 保留改动、清理备份；`discard` 先全量检查外部改动，再逐文件恢复。原地任务禁止命令执行，同目录和父子目录任务互斥。
+- **敏感路径与凭据双端拦截**：硬性禁入磁盘根目录、用户主目录、`~/.dsh`、`~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini` 与桥接自身目录；入参与搜索结果过滤 `.env`、`*.pem`、`*.key`、`.credentials.yaml`、`*secret*`、`.git/**`，审计仅记录元数据与耗时。仓库当前配置保留 10 条目录（3 条可写、7 条只读）；部署前请按实际授权调整。
 - **全版本多帧 Zstd 历史只读检索**：原生支持逐帧解码 `~/.dsh/sessions` 下的多帧 `.jsonl.zstd` 与 `.jsonl`（`v0~v4+` 自动取最高版本去重、容忍尾部未刷盘残缺帧），自动折叠长思考过程并对密钥令牌做 `[REDACTED]` 脱敏。
 - **针对 Google 云端实测调优的 OAuth 2.1 网关**：内置 RFC 9728 资源发现、RFC 8414 授权服务发现、RFC 7591 动态客户端注册（DCR）、PKCE `S256`、刷新令牌单次轮换、磁盘仅存 SHA-256 哈希、全局审批互斥与指数退避防爆破；已原生兼容 Google Gemini 动态回调地址格式、`client_secret_post/basic` 混合换票及 Edge 隐私防跟踪策略。
 
@@ -89,26 +91,40 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 
 | 工具名 | 默认启用 | 说明 |
 | --- | --- | --- |
-| `workspace_list` | 是 | 查看已授权工作区列表、Git 分支状态与当前活跃的隔离修改任务 `task_id` |
-| `dsh_inspect` | 是 | 只读浏览工作区或指定 `task_id` 隔离区，单次最多批量执行 8 项 `glob` / `grep` / `read`（支持行分页） |
-| `dsh_edit` | 是 | 代码写入与精确替换（最多 8 项 `edit` / `write`）；首次调用自动创建外部 Git Worktree 隔离任务 |
-| `dsh_review` | 是 | 查看指定 `task_id` 的文件变更摘要与完整 Git Diff（含新增未跟踪文件差异，支持 20KB 分页） |
-| `dsh_finish` | 是 | 收尾隔离任务：`keep` 在 `task/gemini-<id>` 分支生成快照提交（不自动合并主分支）；`discard` 彻底清理目录与分支 |
+| `workspace_list` | 是 | 返回权限、Git 状态、编辑模式、命令可用性和活跃任务；个别目录异常独立提示 |
+| `dsh_inspect` | 是 | 浏览原目录或指定任务的实际编辑目录，最多 8 项 `glob` / `grep` / `read`；带 `task_id` 登记已读版本 |
+| `dsh_edit` | 是 | 仅可写目录接受最多 8 项 `edit` / `write`；首次自动分流 Git Worktree / 原地备份，并返回可续用的 `task_id` |
+| `dsh_review` | 是 | 审阅双模式任务的修改、新建、删除状态；原地模式提示外部改动，敏感内容隐藏，支持单文件过滤和 20KB 分页 |
+| `dsh_finish` | 是 | Git 模式保留快照分支或清理隔离目录；原地模式保留改动或无冲突回滚，忽略 `commit_message` |
 | `dsh_history` | 是 | 只读列出（`list`）或按 20KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
-| `dsh_pwsh` | 否 | 在指定隔离任务的 Worktree 内执行受限 PowerShell 命令（仅当 `config.yaml` 中 `security.enable_pwsh: true` 时暴露） |
-| `dsh_job` | 否 | 管理由 `dsh_pwsh(run_in_background=true)` 启动的后台任务（`list` / `output` / `kill`，随 `enable_pwsh` 热开关） |
+| `dsh_pwsh` | 否 | 开关开启且工作区当前可写时，仅允许 Git Worktree 任务执行命令；原地任务始终拒绝 |
+| `dsh_job` | 否 | 查看仍在白名单内任务的后台作业；已移出白名单的活跃句柄仍可 `kill` 止损（随 `enable_pwsh` 热开关） |
 
 ---
 
 ## 日常配置热更新与运维
 
-### 添加可读写项目白名单（无需重启服务）
+### 设置两档白名单（无需重启服务）
 编辑 `config.yaml` 中的 `allowed_workspaces` 并保存，下一次工具请求即自动热加载生效：
 
 ```yaml
 allowed_workspaces:
-  - "C:/Projects/YourRepo"
+  read_write:
+    - "C:/Projects/YourRepo"
+    - "C:/Projects/PlainFolder"
+  read_only:
+    - "C:/Documents"
+    - "C:/Projects/YourRepo/reference"
 ```
+
+空子键或 `null` 按空数组处理；旧字符串数组兼容读取但全部降级只读并告警。目录必须已存在；Git 子目录不能绕过隔离，需使用仓库根目录。任务创建后切回只读，仍可 `dsh_inspect`、`dsh_review`、`dsh_finish`；移出白名单则暂停访问，重启保留索引且不预建 Agent，重新加入后可收尾。
+
+### 原地备份模式的已知限制
+
+- 修改直接写入原目录，支持文件写入和替换；不是整个工作区快照，不提供跨文件事务。链接、目录联接、硬链接和非普通文件拒绝修改；首次备份原文件上限为 32 MiB，超过 4 MiB 或含空字节的差异仅显示摘要。
+- 不提供原地 PowerShell。敏感规则、嵌套只读目录、嵌套已提交 Git 仓库均不能绕过；`write` 覆盖已有文件仍须先在同一 `task_id` 读取，`edit` 仅在首次自动任务中预读。
+- 外部修改、删除、崩溃时未确认的写入会阻止自动回滚；`DISCARD_CONFLICT` 会列出相对路径与备份位置。请手工恢复冲突文件到原始状态后重试，或 `keep` 保留当前内容。外部改动标记不会因重读而消失。
+- 回滚预检有冲突时零写入；执行阶段逐文件原子恢复，途中中断需重试同一 `discard`。路径检查不能提供与其他本机进程之间的文件系统互斥，操作期间请避免外部程序同时修改。备份清单缺失时只能 `keep` 释放任务。
 
 ### 绑定完成后的安全收口与日常脚本
 - **锁死新客户端动态注册**：首次绑定稳定后，可将 `config.yaml` 中 `oauth.allow_dynamic_registration` 改为 `false` 保存（已绑定的 Gemini 客户端刷新令牌不受影响）。

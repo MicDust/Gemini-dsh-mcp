@@ -7,9 +7,10 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, createHash, randomUUID } from "node:crypto";
 import { zstdCompressSync } from "node:zlib";
 import type { AgentHandle, BridgeConfig, DshAgent, DshContext, DshToolResult, JobSnapshot } from "../src/types.js";
-import { ConfigLoader, assertFileAllowed, isBlockedFilePath, isForbiddenWorkspacePath, requireWorkspace, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
-import { MAX_OUTPUT_BYTES, capOutput, paginate, redact } from "../src/common.js";
-import { gitExec, WorktreeManager } from "../src/worktree_manager.js";
+import { ConfigLoader, assertFileAllowed, assertStoreRoot, isBlockedFilePath, isForbiddenWorkspacePath, requireWorkspace, requireWritable, workspaceAccess, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
+import { MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
+import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/worktree_manager.js";
+import { prepareInPlaceWrite, reconcilePending, type BackupManifest } from "../src/in_place_backup.js";
 import { HistoryReader, decodeSession, scanZstdFrames } from "../src/history_reader.js";
 import { ToolBridge } from "../src/tool_bridge.js";
 import { HttpGateway, memoryMcpDispatch, startHttpServer } from "../src/http_server.js";
@@ -30,7 +31,7 @@ function configFor(directory: string): BridgeConfig {
   return {
     projectRoot, configPath: path.join(projectRoot, "config.yaml"),
     server: { host: "127.0.0.1", port: 8787, public_base_url: "https://bridge.example.test" },
-    allowed_workspaces: [repo], security: { blocked_file_patterns: [], history_scope: "allowed_only", enable_pwsh: false },
+    allowed_workspaces: [repo], writable_workspaces: [repo], readonly_workspaces: [], security: { blocked_file_patterns: [], history_scope: "allowed_only", enable_pwsh: false },
     isolation: { worktree_root: path.join(directory, "worktrees"), branch_prefix: "task/gemini-" },
     oauth: { allow_dynamic_registration: true, access_token_ttl_hours: 720, allowed_redirect_uris: ["https://oauth-redirect.googleusercontent.com/r/gemini"] },
     env: { authMode: "oauth", adminSecret: secret(), clientId: "测试客户端", clientSecret: secret(), staticToken: secret(), dshHome: path.join(directory, "history") }
@@ -93,13 +94,31 @@ async function initRepo(config: BridgeConfig): Promise<void> {
   await gitExec(["-C", root, "add", "hello.txt"]);
   await gitExec(["-C", root, "commit", "--no-verify", "-m", "测试初始快照"]);
 }
-function services(config: BridgeConfig) {
+function services(config: BridgeConfig, configError: () => string | undefined = () => undefined) {
   const mock = mockContext(); let current = config;
   const manager = new WorktreeManager(mock.ctx, path.join(config.projectRoot, "data", "tasks.json"));
-  const bridge = new ToolBridge(mock.ctx, manager, () => current);
+  const bridge = new ToolBridge(mock.ctx, manager, () => current, configError);
   return { mock, manager, bridge, getConfig: () => current, update: (next: BridgeConfig) => { current = next; } };
 }
 function textOf(reply: { content: Array<{ text: string }> }): string { return reply.content.map(block => block.text).join("\n"); }
+function configYaml(config: BridgeConfig, groups: string): string {
+  return `server: ${JSON.stringify(config.server)}\nallowed_workspaces:\n${groups}\nsecurity:\n  blocked_file_patterns: []\n  history_scope: allowed_only\n  enable_pwsh: false\nisolation: ${JSON.stringify(config.isolation)}\noauth: ${JSON.stringify(config.oauth)}\n`;
+}
+function loaderFixture(config: BridgeConfig, groups: string) {
+  fs.writeFileSync(config.configPath, configYaml(config, groups));
+  // 仅在测试临时目录生成虚构凭据，与真实桥接环境完全隔离。
+  fs.writeFileSync(path.join(config.projectRoot, ".env"), `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=离线测试\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`);
+  const warnings: string[] = [], loader = new ConfigLoader(config.projectRoot, message => warnings.push(message));
+  return { loader, warnings, set: (next: string) => fs.writeFileSync(config.configPath, configYaml(config, next)) };
+}
+function inPlace(task: ReturnType<WorktreeManager["list"]>[number]): InPlaceTask {
+  assert.equal(task.mode, "in-place"); if (task.mode !== "in-place") throw new Error("预期原地任务"); return task;
+}
+function manifestOf(task: InPlaceTask): BackupManifest { return JSON.parse(fs.readFileSync(path.join(task.backupDir, "manifest.json"), "utf8").replace(/^\uFEFF/, "")) as BackupManifest; }
+async function editOk(api: ReturnType<typeof services>, root: string, ops: Array<Record<string, unknown>>, taskId?: string) {
+  const reply = await api.bridge.call("dsh_edit", { workspace: root, ...(taskId ? { task_id: taskId } : {}), ops });
+  assert.ok(!reply.isError, textOf(reply)); return reply;
+}
 
 test("全部源码、脚本、配置与文档遵守 UTF-8 BOM 编码约定", () => {
   const noBom = new Set(["package.json", "package-lock.json", "tsconfig.json", "tsconfig.test.json", ".gitattributes"]);
@@ -130,6 +149,8 @@ test("空白名单、硬性禁入目录与同名前缀不能绕过", t => {
   assert.throws(() => resolveContainedPath(root, evil));
   for (const name of ["CON", "AUX.txt", "COM1.log", "x:stream", "x\0y", "name. "]) assert.throws(() => resolveContainedPath(root, name));
   assert.equal(resolveContainedPath(root, "new/sub/file.txt"), path.join(root, "new", "sub", "file.txt"));
+  for (const invalid of [config.projectRoot, path.join(root, "backups"), path.dirname(root), "bad:stream"]) assert.throws(() => assertStoreRoot(config, invalid), { code: "WORKTREE_INVALID" });
+  assert.equal(assertStoreRoot(config), config.isolation.worktree_root);
 });
 test("目录联接、软链和敏感文件在入参与输出两端均被拦截", t => {
   const directory = temporary(t), config = configFor(directory), root = config.allowed_workspaces[0], outside = path.join(directory, "outside");
@@ -146,8 +167,7 @@ test("目录联接、软链和敏感文件在入参与输出两端均被拦截",
 });
 test("配置快照不可变，合法热更新生效，错误 YAML 保留上一快照", t => {
   const directory = temporary(t), config = configFor(directory), root = config.projectRoot;
-  const original = fs.readFileSync(path.join(sourceRoot, "config.yaml"), "utf8");
-  const configured = original.replace('allowed_workspaces: []', `allowed_workspaces: [${JSON.stringify(config.allowed_workspaces[0].replace(/\\/g, "/"))}]`).replace('"%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"', JSON.stringify(config.isolation.worktree_root.replace(/\\/g, "/")));
+  const configured = configYaml(config, `  read_write: [${JSON.stringify(config.allowed_workspaces[0])}]\n  read_only: []`);
   fs.writeFileSync(path.join(root, "config.yaml"), configured);
   fs.writeFileSync(path.join(root, ".env"), `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=测试客户端\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`);
   const warnings: string[] = [], loader = new ConfigLoader(root, message => warnings.push(message)), first = loader.getConfigSnapshot();
@@ -155,10 +175,14 @@ test("配置快照不可变，合法热更新生效，错误 YAML 保留上一�
   fs.writeFileSync(path.join(root, "config.yaml"), configured.replace("enable_pwsh: false", "enable_pwsh: true"));
   const second = loader.getConfigSnapshot(); assert.equal(second.security.enable_pwsh, true);
   fs.writeFileSync(path.join(root, "config.yaml"), "security: [\n");
+  assert.equal(loader.getConfigSnapshot(), second); assert.equal(warnings.length, 1); assert.ok(loader.lastError());
   assert.equal(loader.getConfigSnapshot(), second); assert.equal(warnings.length, 1);
   fs.writeFileSync(path.join(root, "config.yaml"), configured);
+  assert.equal(loader.getConfigSnapshot().security.enable_pwsh, false); assert.equal(loader.lastError(), undefined);
+  const valid = loader.getConfigSnapshot();
+  fs.writeFileSync(path.join(root, "config.yaml"), configured);
   fs.writeFileSync(path.join(root, ".env"), `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=测试客户端\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\nDSH_HOME=C:/temp\n`);
-  assert.equal(loader.getConfigSnapshot(), second); assert.equal(warnings.length, 2);
+  assert.equal(loader.getConfigSnapshot(), valid); assert.equal(warnings.length, 2);
 });
 test("只读 Agent 及时释放，双向过滤与命令开关实时生效", async t => {
   const directory = temporary(t), config = configFor(directory), api = services(config), root = config.allowed_workspaces[0];
@@ -184,6 +208,7 @@ test("真实 Git 隔离、篡改 .git 防逃逸、新文件审阅与快照提交
   fs.writeFileSync(path.join(root, "hello.txt"), "主工作区尚未提交\n");
   const edit = await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "edit", file_path: "hello.txt", old_string: "旧内容", new_string: "隔离内容" }, { kind: "write", file_path: "sub/new.txt", content: "新增文件\n" }] });
   assert.ok(!edit.isError, textOf(edit)); const record = api.manager.list()[0];
+  assert.equal(record.mode, "worktree"); if (record.mode !== "worktree") throw new Error("预期 Git 任务");
   assert.ok(record.worktreeDir.startsWith(config.isolation.worktree_root + path.sep)); assert.equal(record.branch, "task/gemini-" + record.id);
   assert.equal(fs.readFileSync(path.join(root, "hello.txt"), "utf8"), "主工作区尚未提交\n"); assert.equal(fs.existsSync(path.join(root, "sub", "new.txt")), false);
   const forged = path.join(directory, "forged"), hooks = path.join(forged, "hooks"), marker = path.join(directory, "hook-ran");
@@ -209,7 +234,8 @@ test("已有任务保留先读后改拦截，重启恢复后可放弃并清理�
   await initRepo(config);
   const initial = await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "hello.txt", content: "盲目覆盖" }] });
   assert.equal(initial.isError, true); assert.match(textOf(initial), /FS_NOT_OBSERVED/);
-  const record = api.manager.list()[0]; assert.equal(fs.readFileSync(path.join(record.worktreeDir, "hello.txt"), "utf8"), "旧内容\n");
+  const record = api.manager.list()[0]; assert.equal(record.mode, "worktree"); if (record.mode !== "worktree") throw new Error("预期 Git 任务");
+  assert.equal(fs.readFileSync(path.join(record.worktreeDir, "hello.txt"), "utf8"), "旧内容\n");
   await api.bridge.call("dsh_inspect", { workspace: root, task_id: record.id, ops: [{ kind: "read", file_path: "hello.txt" }] });
   const rewritten = await api.bridge.call("dsh_edit", { workspace: root, task_id: record.id, ops: [{ kind: "write", file_path: "hello.txt", content: "确认后的覆盖" }] });
   assert.ok(!rewritten.isError, textOf(rewritten));
@@ -225,6 +251,7 @@ test("已有任务保留先读后改拦截，重启恢复后可放弃并清理�
 test("保留任务拒绝敏感新增文件及外部目录联接", async t => {
   const directory = temporary(t), config = configFor(directory), api = services(config), root = config.allowed_workspaces[0];
   await initRepo(config); const task = await api.manager.create(config, root);
+  assert.equal(task.mode, "worktree"); if (task.mode !== "worktree") throw new Error("预期 Git 任务");
   fs.writeFileSync(path.join(task.worktreeDir, ".env"), "不应进入快照");
   await assert.rejects(api.manager.finishTask(config, task.id, "keep"));
   fs.unlinkSync(path.join(task.worktreeDir, ".env"));
@@ -263,6 +290,292 @@ test("UTF-8 返回上限、按页重组与审计摘要不保留内容和命令",
   const summary = JSON.stringify(summarizeArguments({ content: "正文秘密", command: "命令秘密", token: "令牌秘密", ops: [{ kind: "write", file_path: "x.ts", content: "正文秘密", new_string: "替换秘密" }] }));
   assert.doesNotMatch(summary, /秘密/); assert.match(summary, /x\.ts/);
   assert.equal(redact("Bearer " + "x".repeat(32)), "Bearer [REDACTED]");
+});
+test("两档配置解析、空子键、旧数组降级及重复路径只读优先", t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], fixture = loaderFixture(config, `  read_write: [${JSON.stringify(root)}]\n  read_only:`);
+  const first = fixture.loader.getConfigSnapshot();
+  assert.deepEqual(first.writable_workspaces, [fs.realpathSync.native(root)]); assert.deepEqual(first.readonly_workspaces, []);
+  assert.ok(Object.isFrozen(first.writable_workspaces)); assert.ok(Object.isFrozen(first.readonly_workspaces));
+  fixture.set("  read_write: null");
+  assert.deepEqual(fixture.loader.getConfigSnapshot().allowed_workspaces, []);
+  fixture.set(`  read_only: [${JSON.stringify(root)}, ${JSON.stringify(root)}]`);
+  assert.equal(fixture.loader.getConfigSnapshot().allowed_workspaces.length, 1);
+  fixture.set(`  read_write: [${JSON.stringify(root)}]\n  read_only: [${JSON.stringify(root)}]`);
+  const overlap = fixture.loader.getConfigSnapshot();
+  assert.deepEqual(overlap.writable_workspaces, []); assert.equal(overlap.readonly_workspaces?.length, 1); assert.match(fixture.warnings.join("\n"), /只读优先/);
+  fixture.set(`  - ${JSON.stringify(root)}`);
+  const legacy = fixture.loader.getConfigSnapshot(); assert.deepEqual(legacy.writable_workspaces, []); assert.equal(workspaceAccess(legacy, root), "read-only");
+  const count = fixture.warnings.length; fixture.loader.getConfigSnapshot(); assert.equal(fixture.warnings.length, count); assert.match(fixture.warnings.join("\n"), /旧数组/);
+});
+test("嵌套目录最长匹配、同长只读优先与旧测试对象兼容", async t => {
+  const config = configFor(temporary(t)), root = fs.realpathSync.native(config.allowed_workspaces[0]), child = path.join(root, "readonly"); fs.mkdirSync(child);
+  const fixture = loaderFixture(config, `  read_write: [${JSON.stringify(root)}]\n  read_only: [${JSON.stringify(child)}]`), parsed = fixture.loader.getConfigSnapshot();
+  assert.equal(workspaceAccess(parsed, path.join(child, "missing.txt")), "read-only");
+  assert.throws(() => requireWritable(parsed, path.join(child, "missing.txt")), { code: "WORKSPACE_READ_ONLY" });
+  assert.equal(workspaceAccess(parsed, path.join(root, "new.txt")), "read-write");
+  const api = services(parsed);
+  assert.match(textOf(await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "readonly/new.txt", content: "禁止" }] })), /WORKSPACE_READ_ONLY/);
+  assert.equal(api.manager.list().length, 0);
+  fixture.set(`  read_only: [${JSON.stringify(root)}]\n  read_write: [${JSON.stringify(child)}]`);
+  assert.equal(workspaceAccess(fixture.loader.getConfigSnapshot(), path.join(child, "new.txt")), "read-write");
+  const fallback = { ...config, readonly_workspaces: undefined, allowed_workspaces: [root, child], writable_workspaces: [root] };
+  assert.equal(workspaceAccess(fallback, child), "read-only"); assert.equal(workspaceAccess(fallback, path.join(root, "other")), "read-write");
+  assert.equal(workspaceAccess({ ...config, readonly_workspaces: [root] }, root), "read-only");
+  assert.equal(workspaceAccess(config, path.join(path.dirname(root), "unlisted")), undefined);
+  const reverse = services(fixture.loader.getConfigSnapshot());
+  await editOk(reverse, child, [{ kind: "write", file_path: "allowed.txt", content: "子目录显式可写" }]);
+  await reverse.manager.finishTask(reverse.getConfig(), reverse.manager.list()[0].id, "discard");
+  // 同一最长匹配规则也必须作用于已存在的 Worktree 映射目标。
+  const gitConfig = configFor(temporary(t)), gitRoot = gitConfig.allowed_workspaces[0]; await initRepo(gitConfig);
+  const gitApi = services(gitConfig), task = await gitApi.manager.create(gitConfig, gitRoot);
+  const ref = path.join(gitRoot, "reference"); fs.mkdirSync(ref);
+  gitApi.update({ ...gitConfig, allowed_workspaces: [gitRoot, ref], readonly_workspaces: [ref] });
+  assert.match(textOf(await gitApi.bridge.call("dsh_edit", { workspace: gitRoot, task_id: task.id, ops: [{ kind: "write", file_path: "reference/new.txt", content: "禁止" }] })), /WORKSPACE_READ_ONLY/);
+  await gitApi.manager.finishTask(gitApi.getConfig(), task.id, "discard");
+});
+test("配置损坏触发写熔断而读取照常，修复后立即恢复", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0]; fs.writeFileSync(path.join(root, "hello.txt"), "可读");
+  const fixture = loaderFixture(config, `  read_write: [${JSON.stringify(root)}]`), mock = mockContext();
+  const manager = new WorktreeManager(mock.ctx, path.join(config.projectRoot, "data", "tasks.json")), bridge = new ToolBridge(mock.ctx, manager, fixture.loader.getConfigSnapshot, fixture.loader.lastError);
+  fs.writeFileSync(config.configPath, "allowed_workspaces: [\n");
+  const edit = await bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "new.txt", content: "禁止" }] });
+  assert.match(textOf(edit), /CONFIG_STALE_WRITE_BLOCKED/); assert.equal(manager.list().length, 0);
+  assert.match(textOf(await bridge.call("dsh_pwsh", { task_id: randomUUID(), command: "Get-Date", description: "熔断" })), /CONFIG_STALE_WRITE_BLOCKED/);
+  assert.ok(!(await bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "hello.txt" }] })).isError);
+  assert.match(textOf(await bridge.call("workspace_list", {})), /config_warning/); assert.ok(fixture.loader.lastError());
+  fixture.set(`  read_write: [${JSON.stringify(root)}]\n  read_only: []`);
+  assert.ok(!(await bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "new.txt", content: "恢复" }] })).isError);
+  assert.equal(fixture.loader.lastError(), undefined); await manager.finishTask(fixture.loader.getConfigSnapshot(), manager.list()[0].id, "discard");
+});
+test("只读 Git 仓库与普通目录拒绝编辑且不创建任务或分支，读取正常", async t => {
+  for (const git of [false, true]) {
+    const config = configFor(temporary(t)), root = config.allowed_workspaces[0];
+    if (git) await initRepo(config); else fs.writeFileSync(path.join(root, "hello.txt"), "普通文件");
+    const readonly = { ...config, writable_workspaces: [], readonly_workspaces: [root] }, api = services(readonly);
+    const before = git ? await gitExec(["-C", root, "branch", "--list"]) : "";
+    assert.match(textOf(await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "x.txt", content: "禁止" }] })), /WORKSPACE_READ_ONLY/);
+    assert.equal(api.manager.list().length, 0); assert.equal(api.mock.counters().created, 0);
+    if (git) assert.equal(await gitExec(["-C", root, "branch", "--list"]), before);
+    assert.ok(!(await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "hello.txt" }] })).isError);
+  }
+});
+test("Git 状态自动分流：普通目录、无提交仓库、仓库子目录和损坏元数据", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config);
+  assert.equal((await probeGit(root)).kind, "none");
+  await gitExec(["init", root]); assert.equal((await probeGit(root)).kind, "unborn");
+  const task = await api.manager.create(config, root); assert.equal(task.mode, "in-place"); await api.manager.finishTask(config, task.id, "keep");
+  await initRepo(config); assert.equal((await probeGit(root)).kind, "root");
+  const child = path.join(root, "sub"); fs.mkdirSync(child); assert.equal((await probeGit(child)).kind, "inside");
+  assert.match(textOf(await api.bridge.call("dsh_edit", { workspace: child, ops: [{ kind: "write", file_path: "x.txt", content: "禁止" }] })), /GIT_ROOT_REQUIRED/);
+  const brokenConfig = configFor(temporary(t)), broken = brokenConfig.allowed_workspaces[0], brokenApi = services(brokenConfig);
+  fs.writeFileSync(path.join(broken, ".git"), "gitdir: missing-metadata\n");
+  assert.equal((await probeGit(broken)).kind, "unknown");
+  assert.match(textOf(await brokenApi.bridge.call("dsh_edit", { workspace: broken, ops: [{ kind: "write", file_path: "x.txt", content: "禁止" }] })), /GIT_STATE_UNKNOWN/);
+  assert.equal(brokenApi.manager.list().length, 0);
+});
+test("原地工作区禁止绕过嵌套已提交仓库，异常 HEAD 不降级原地模式", async t => {
+  const directory = temporary(t), config = configFor(directory), root = config.allowed_workspaces[0], api = services(config), nested = path.join(root, "nested"); fs.mkdirSync(nested);
+  await initRepo({ ...config, allowed_workspaces: [nested], writable_workspaces: [nested] });
+  const reply = await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "nested/x.txt", content: "禁止" }] });
+  assert.match(textOf(reply), /GIT_ROOT_REQUIRED/); assert.equal(fs.existsSync(path.join(nested, "x.txt")), false);
+  const task = inPlace(api.manager.list()[0]); assert.equal(manifestOf(task).entries.length, 0); await api.manager.finishTask(config, task.id, "keep");
+  await gitExec(["-C", nested, "symbolic-ref", "HEAD", "refs/heads/not-born"]);
+  assert.equal((await probeGit(nested)).kind, "unknown");
+  const sub = path.join(nested, "sub"); fs.mkdirSync(sub); assert.equal((await probeGit(sub)).kind, "inside");
+});
+test("原地 discard 精确恢复 BOM 与 CRLF、多次改动仅备份一次并清理新建空目录", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config), file = path.join(root, "hello.txt"), original = Buffer.from("\uFEFF第一行\r\n第二行\r\n");
+  fs.writeFileSync(file, original); fs.mkdirSync(path.join(root, "existing-empty"));
+  const first = await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "第一行", new_string: "初改" }, { kind: "write", file_path: "new/deep/new.txt", content: "新建" }, { kind: "write", file_path: "existing-empty/new.txt", content: "临时" }]);
+  const task = inPlace(api.manager.list()[0]); assert.match(textOf(first), /task_id:|原地修改/);
+  await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "初改", new_string: "再改" }], task.id);
+  const manifest = manifestOf(task); assert.equal(manifest.entries.length, 3); assert.equal(manifest.nextBlobSeq, 2); assert.equal(fs.readdirSync(path.join(task.backupDir, "blobs")).length, 1);
+  const saved = manifest.entries.find(entry => entry.path === "hello.txt")!.original!;
+  assert.deepEqual(fs.readFileSync(path.join(task.backupDir, saved.blob)), original);
+  const done = await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" }); assert.ok(!done.isError, textOf(done));
+  assert.deepEqual(fs.readFileSync(file), original); assert.equal(fs.existsSync(path.join(root, "new")), false); assert.equal(fs.existsSync(path.join(root, "existing-empty", "new.txt")), false);
+  assert.equal(fs.existsSync(path.join(root, "existing-empty")), true); assert.equal(fs.existsSync(task.backupDir), false); assert.equal(api.mock.counters().disposed, 1);
+});
+test("原地 keep 保留改动并清理备份，忽略提交说明且禁止重复收尾", async t => {
+  const config = configFor(temporary(t)), api = services(config), root = config.allowed_workspaces[0];
+  await editOk(api, root, [{ kind: "write", file_path: "new.txt", content: "保留内容" }]); const task = inPlace(api.manager.list()[0]);
+  const reply = await api.bridge.call("dsh_finish", { task_id: task.id, action: "keep", commit_message: "不适用" });
+  assert.ok(!reply.isError, textOf(reply)); assert.match(textOf(reply), /已忽略 commit_message/); assert.equal(fs.existsSync(task.backupDir), false);
+  assert.equal(fs.readFileSync(path.join(root, "new.txt"), "utf8"), "保留内容"); assert.equal(api.manager.list()[0].state, "kept");
+  assert.match(textOf(await api.bridge.call("dsh_finish", { task_id: task.id, action: "keep" })), /TASK_NOT_ACTIVE/);
+});
+test("原地先读后改、首次失败清理条目、版本失效及持久 tainted", async t => {
+  const config = configFor(temporary(t)), api = services(config), root = config.allowed_workspaces[0], file = path.join(root, "hello.txt"); fs.writeFileSync(file, "原始");
+  const failed = await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "hello.txt", content: "盲写" }] });
+  assert.match(textOf(failed), /FS_NOT_OBSERVED/); const task = inPlace(api.manager.list()[0]); assert.match(textOf(failed), new RegExp(task.id));
+  assert.equal(manifestOf(task).entries.length, 0); assert.equal(fs.readdirSync(path.join(task.backupDir, "blobs")).length, 0);
+  const failedNew = await prepareInPlaceWrite(task, config, "temporary/deep/new.txt"); fs.mkdirSync(path.dirname(failedNew.file), { recursive: true }); failedNew.settle(false);
+  assert.equal(fs.existsSync(path.join(root, "temporary")), false); assert.equal(manifestOf(task).entries.length, 0);
+  await api.bridge.call("dsh_inspect", { workspace: root, task_id: task.id, ops: [{ kind: "read", file_path: "hello.txt" }] });
+  await editOk(api, root, [{ kind: "write", file_path: "hello.txt", content: "本任务" }], task.id);
+  const unchanged = await prepareInPlaceWrite(task, config, "hello.txt"); unchanged.settle(false);
+  assert.equal(manifestOf(task).entries[0].pending, false); assert.equal(manifestOf(task).entries[0].tainted, false);
+  fs.writeFileSync(file, "外部改动");
+  const stale = await api.bridge.call("dsh_edit", { workspace: root, task_id: task.id, ops: [{ kind: "edit", file_path: "hello.txt", old_string: "外部", new_string: "重写" }] });
+  assert.match(textOf(stale), /FS_STALE_VERSION/); assert.equal(manifestOf(task).entries[0].tainted, true);
+  await api.bridge.call("dsh_inspect", { workspace: root, task_id: task.id, ops: [{ kind: "read", file_path: "hello.txt" }] });
+  await editOk(api, root, [{ kind: "write", file_path: "hello.txt", content: "重读后修改" }], task.id);
+  assert.equal(manifestOf(task).entries[0].tainted, true);
+  assert.match(textOf(await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })), /DISCARD_CONFLICT/);
+  fs.writeFileSync(file, "原始"); assert.ok(!(await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })).isError);
+});
+test("原地 review 展示修改和新建 diff、过滤反斜杠路径、分页且不泄漏备份路径", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config); fs.writeFileSync(path.join(root, "hello.txt"), "旧文本\n-- 旧头\n");
+  await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "旧文本\n-- 旧头", new_string: "新文本\n++ 新头" }, { kind: "write", file_path: "sub/new.txt", content: "新增内容\n" }, { kind: "write", file_path: "pages.txt", content: "分页内容\n".repeat(5000) }]);
+  const task = inPlace(api.manager.list()[0]);
+  const modified = textOf(await api.bridge.call("dsh_review", { task_id: task.id, file_path: "hello.txt" }));
+  assert.match(modified, /--- a\/hello.txt/); assert.match(modified, /\+新文本/); assert.ok(!modified.includes(task.backupDir)); assert.ok(!modified.includes(root)); assert.doesNotMatch(modified, /blobs\/|0001.bin/);
+  assert.match(modified, /--- 旧头/); assert.match(modified, /\+\+\+ 新头/);
+  const single = textOf(await api.bridge.call("dsh_review", { task_id: task.id, file_path: process.platform === "win32" ? "SUB\\NEW.TXT" : "sub/new.txt" }));
+  assert.match(single, /\+新增内容/); assert.doesNotMatch(single, /hello\.txt|pages\.txt/);
+  const page1 = textOf(await api.bridge.call("dsh_review", { task_id: task.id })), page2 = textOf(await api.bridge.call("dsh_review", { task_id: task.id, page: 2 }));
+  assert.match(page1, /page=2/); assert.match(page2, /第 2\//); assert.ok(Buffer.byteLength(page1) <= MAX_OUTPUT_BYTES); assert.ok(Buffer.byteLength(page2) <= MAX_OUTPUT_BYTES);
+  await api.manager.finishTask(config, task.id, "discard");
+});
+test("原地 review 二进制与大文件摘要、敏感规则隐藏和外部删除状态", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config);
+  fs.writeFileSync(path.join(root, "binary.bin"), Buffer.from([1, 0, 2])); fs.writeFileSync(path.join(root, "large.txt"), "大".repeat(2 * 1024 * 1024)); fs.writeFileSync(path.join(root, "deleted.txt"), "原文件");
+  const task = inPlace(await api.manager.create(config, root));
+  for (const name of ["binary.bin", "large.txt", "deleted.txt"]) { const guard = await prepareInPlaceWrite(task, config, name); fs.writeFileSync(guard.file, name === "binary.bin" ? Buffer.from([3, 0, 4]) : name === "large.txt" ? "大".repeat(2 * 1024 * 1024) + "改" : "已改"); guard.settle(true); }
+  await editOk(api, root, [{ kind: "write", file_path: "hidden.txt", content: "不应泄漏正文" }], task.id);
+  fs.unlinkSync(path.join(root, "deleted.txt"));
+  const sensitive = { ...config, security: { ...config.security, blocked_file_patterns: ["**/hidden.txt"] } }; api.update(sensitive);
+  const review = textOf(await api.bridge.call("dsh_review", { task_id: task.id }));
+  for (const expected of [/二进制文件差异/, /大文件差异/, /已隐藏内容/, /外部改动/, /D（/]) assert.match(review, expected);
+  assert.doesNotMatch(review, /不应泄漏正文/);
+  assert.match(textOf(await api.bridge.call("dsh_review", { task_id: task.id, file_path: "hidden.txt" })), /FILE_BLOCKED/);
+  fs.writeFileSync(path.join(root, "deleted.txt"), "原文件");
+  await api.manager.finishTask(sensitive, task.id, "discard"); assert.equal(fs.existsSync(path.join(root, "hidden.txt")), false);
+});
+test("原地路径防护：链接、硬链接、非普通文件及超过备份上限", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config), task = inPlace(await api.manager.create(config, root));
+  const folder = path.join(root, "real"); fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, "x.txt"), "原文件");
+  fs.symlinkSync(folder, path.join(root, "link"), process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(prepareInPlaceWrite(task, config, "link/x.txt"), { code: "LINK_NOT_ALLOWED" });
+  fs.linkSync(path.join(folder, "x.txt"), path.join(root, "hard.txt"));
+  await assert.rejects(prepareInPlaceWrite(task, config, "hard.txt"), { code: "HARDLINK_NOT_ALLOWED" });
+  await assert.rejects(prepareInPlaceWrite(task, config, "real"), { code: "FILE_NOT_REGULAR" });
+  const huge = path.join(root, "huge.bin"), fd = fs.openSync(huge, "w"); try { fs.ftruncateSync(fd, 32 * 1024 * 1024 + 1); } finally { fs.closeSync(fd); }
+  await assert.rejects(prepareInPlaceWrite(task, config, "huge.bin"), { code: "BACKUP_TOO_LARGE" });
+  assert.equal(manifestOf(task).entries.length, 0); await api.manager.finishTask(config, task.id, "keep");
+});
+test("discard 全量冲突预检零写入，手工恢复冲突后可重试", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config);
+  for (const name of ["a.txt", "b.txt"]) fs.writeFileSync(path.join(root, name), "原始");
+  await editOk(api, root, ["a.txt", "b.txt"].map(file_path => ({ kind: "edit", file_path, old_string: "原始", new_string: "任务修改" })));
+  const task = inPlace(api.manager.list()[0]); fs.writeFileSync(path.join(root, "b.txt"), "外部修改");
+  const failed = await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" });
+  for (const expected of [/DISCARD_CONFLICT/, /b.txt/, /blobs/]) assert.match(textOf(failed), expected);
+  assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "任务修改"); assert.equal(fs.readFileSync(path.join(root, "b.txt"), "utf8"), "外部修改"); assert.equal(api.manager.list()[0].cleanupAction, undefined); assert.equal(api.mock.counters().disposed, 0);
+  fs.writeFileSync(path.join(root, "b.txt"), "原始"); await api.manager.finishTask(config, task.id, "discard");
+  assert.equal(fs.readFileSync(path.join(root, "a.txt"), "utf8"), "原始"); assert.equal(fs.existsSync(task.backupDir), false);
+});
+test("discard 检查备份完整性与恢复路径链接，审阅安全隐藏链接内容", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config), file = path.join(root, "hello.txt"); fs.writeFileSync(file, "原始");
+  await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "原始", new_string: "修改" }]); const task = inPlace(api.manager.list()[0]), entry = manifestOf(task).entries[0], blob = path.join(task.backupDir, entry.original!.blob), bytes = fs.readFileSync(blob);
+  fs.writeFileSync(blob, "损坏"); assert.match(textOf(await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })), /BACKUP_CORRUPTED/); assert.equal(fs.readFileSync(file, "utf8"), "修改"); fs.writeFileSync(blob, bytes);
+  const destination = path.join(root, "elsewhere.txt"); fs.writeFileSync(destination, "不得读取"); fs.unlinkSync(file);
+  // 目录联接不依赖 Windows 开发者模式，可覆盖逐段链接防护。
+  fs.mkdirSync(path.join(root, "linked")); const guard = await prepareInPlaceWrite(task, config, "linked/new.txt"); fs.writeFileSync(guard.file, "新增"); guard.settle(true);
+  fs.rmSync(path.join(root, "linked"), { recursive: true }); fs.mkdirSync(path.join(root, "target")); fs.symlinkSync(path.join(root, "target"), path.join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const review = textOf(await api.bridge.call("dsh_review", { task_id: task.id })); assert.match(review, /已隐藏内容/); assert.doesNotMatch(review, /不得读取/);
+  assert.match(textOf(await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })), /DISCARD_CONFLICT/); assert.equal(api.manager.list()[0].cleanupAction, undefined);
+  await api.manager.finishTask(config, task.id, "keep");
+});
+test("原地任务重启恢复、pending 对账及懒创建 Agent", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config);
+  fs.writeFileSync(path.join(root, "same.txt"), "原始未变"); fs.writeFileSync(path.join(root, "changed.txt"), "原始");
+  const task = inPlace(await api.manager.create(config, root));
+  await prepareInPlaceWrite(task, config, "same.txt"); await prepareInPlaceWrite(task, config, "changed.txt"); fs.writeFileSync(path.join(root, "changed.txt"), "崩溃前写入");
+  await api.manager.dispose(); const restored = services(config); await restored.manager.recover(config);
+  assert.equal(restored.mock.counters().created, 0); const manifest = manifestOf(task); assert.ok(manifest.entries.every(entry => !entry.pending)); assert.equal(manifest.entries[0].tainted, false); assert.equal(manifest.entries[1].tainted, true);
+  await restored.bridge.call("dsh_inspect", { workspace: root, task_id: task.id, ops: [{ kind: "read", file_path: "same.txt" }] }); assert.equal(restored.mock.counters().created, 1);
+  assert.match(textOf(await restored.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })), /DISCARD_CONFLICT/);
+  fs.writeFileSync(path.join(root, "changed.txt"), "原始"); await restored.manager.finishTask(config, task.id, "discard");
+  const unsafe = inPlace(await restored.manager.create(config, root));
+  fs.mkdirSync(path.join(root, "pending-dir")); const pending = await prepareInPlaceWrite(unsafe, config, "pending-dir/file.txt");
+  fs.rmdirSync(path.dirname(pending.file)); fs.mkdirSync(path.join(root, "pending-target")); fs.symlinkSync(path.join(root, "pending-target"), path.join(root, "pending-dir"), process.platform === "win32" ? "junction" : "dir");
+  reconcilePending(unsafe, config); assert.equal(manifestOf(unsafe).entries[0].tainted, true); assert.equal(manifestOf(unsafe).entries[0].pending, false);
+  await restored.manager.finishTask(config, unsafe.id, "keep");
+});
+test("备份缺失容错、discard 清理中断幂等重试及恢复绑定防替换", async t => {
+  const config = configFor(temporary(t)), root = config.allowed_workspaces[0], api = services(config), task = inPlace(await api.manager.create(config, root));
+  fs.rmSync(task.backupDir, { recursive: true }); await api.manager.dispose();
+  const restored = services(config); await restored.manager.recover(config); assert.equal(restored.manager.list().length, 1);
+  assert.match(textOf(await restored.bridge.call("dsh_review", { task_id: task.id })), /BACKUP_MISSING/); assert.match(textOf(await restored.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })), /BACKUP_MISSING/);
+  assert.match(textOf(await restored.bridge.call("dsh_edit", { workspace: root, task_id: task.id, ops: [{ kind: "write", file_path: "x.txt", content: "不写" }] })), /BACKUP_MISSING/);
+  assert.ok(!(await restored.bridge.call("dsh_finish", { task_id: task.id, action: "keep" })).isError);
+  const next = inPlace(await restored.manager.create(config, root));
+  const active = restored.manager.get(next.id, config); active.cleanupAction = "discard";
+  atomicJson(path.join(config.projectRoot, "data", "tasks.json"), restored.manager.list());
+  fs.unlinkSync(path.join(next.backupDir, "manifest.json")); await restored.manager.dispose();
+  const retry = services(config); await retry.manager.recover(config); await retry.manager.finishTask(config, next.id, "discard"); assert.equal(fs.existsSync(next.backupDir), false);
+  await editOk(retry, root, [{ kind: "write", file_path: "partial-a.txt", content: "新增甲" }, { kind: "write", file_path: "partial-b.txt", content: "新增乙" }]);
+  const partial = inPlace(retry.manager.list().find(item => item.state === "active")!);
+  retry.manager.get(partial.id, config).cleanupAction = "discard"; atomicJson(path.join(config.projectRoot, "data", "tasks.json"), retry.manager.list());
+  fs.unlinkSync(path.join(root, "partial-a.txt")); await retry.manager.dispose();
+  const partialRetry = services(config); await partialRetry.manager.recover(config); await partialRetry.manager.finishTask(config, partial.id, "discard");
+  assert.equal(fs.existsSync(path.join(root, "partial-b.txt")), false); assert.equal(fs.existsSync(partial.backupDir), false);
+  const linked = inPlace(await partialRetry.manager.create(config, root)), outside = path.join(path.dirname(root), "outside-backup"); fs.mkdirSync(outside); fs.rmSync(linked.backupDir, { recursive: true }); fs.symlinkSync(outside, linked.backupDir, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => partialRetry.manager.get(linked.id, config), { code: "TASK_PATH_CHANGED" });
+});
+test("任务热切只读仍可读取审阅收尾，Git 命令立即禁止", async t => {
+  for (const git of [false, true]) {
+    const base = configFor(temporary(t)), config = { ...base, security: { ...base.security, enable_pwsh: true } }, root = config.allowed_workspaces[0], api = services(config);
+    if (git) await initRepo(config); else fs.writeFileSync(path.join(root, "hello.txt"), "旧内容\n");
+    await editOk(api, root, [{ kind: "edit", file_path: "hello.txt", old_string: "旧", new_string: "新" }]); const task = api.manager.list()[0];
+    api.update({ ...config, writable_workspaces: [], readonly_workspaces: [root] });
+    assert.match(textOf(await api.bridge.call("dsh_edit", { workspace: root, task_id: task.id, ops: [{ kind: "write", file_path: "x.txt", content: "不写" }] })), /WORKSPACE_READ_ONLY/);
+    assert.match(textOf(await api.bridge.call("dsh_pwsh", { task_id: task.id, command: "Get-Date", description: "禁止命令" })), git ? /WORKSPACE_READ_ONLY/ : /PWSH_IN_PLACE_FORBIDDEN/);
+    assert.ok(!(await api.bridge.call("dsh_inspect", { workspace: root, task_id: task.id, ops: [{ kind: "read", file_path: "hello.txt" }] })).isError);
+    assert.ok(!(await api.bridge.call("dsh_review", { task_id: task.id })).isError); assert.match(textOf(await api.bridge.call("workspace_list", {})), /仅可审阅或收尾/);
+    assert.ok(!(await api.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })).isError);
+  }
+});
+test("移出白名单后恢复不丢任务，后台作业隐藏但 kill 仍可止损", async t => {
+  for (const git of [false, true]) {
+    const base = configFor(temporary(t)), config = { ...base, security: { ...base.security, enable_pwsh: true } }, root = config.allowed_workspaces[0], api = services(config);
+    if (git) await initRepo(config);
+    const task = await api.manager.create(config, root), handle = await api.manager.ensureHandle(task);
+    const job: JobSnapshot = { id: randomUUID(), kind: "pwsh", label: "本桥接作业", status: "running", startedAt: Date.now() };
+    api.mock.ctx.jobs.list = caller => caller === handle.agent ? [job] : [];
+    api.mock.ctx.jobs.kill = id => { assert.equal(id, job.id); job.status = "killed"; return "requested"; };
+    const hidden = { ...config, allowed_workspaces: [], writable_workspaces: [], readonly_workspaces: [] }; api.update(hidden);
+    assert.equal(textOf(await api.bridge.call("dsh_job", { action: "list" })), "[]");
+    assert.match(textOf(await api.bridge.call("dsh_job", { action: "output", job_id: job.id, wait_ms: 0 })), /JOB_NOT_OWNED/);
+    assert.ok(!(await api.bridge.call("dsh_job", { action: "kill", job_id: job.id })).isError); assert.equal(job.status, "killed");
+    const listed = textOf(await api.bridge.call("workspace_list", {})); assert.match(listed, /paused_tasks/); assert.ok(!listed.includes(root));
+    await api.manager.dispose(); const recovered = services(hidden); await recovered.manager.recover(hidden);
+    assert.equal(recovered.manager.list()[0].id, task.id); assert.equal(recovered.mock.counters().created, 0);
+    assert.ok(!(await recovered.bridge.call("dsh_job", { action: "list" })).isError); recovered.update(config);
+    assert.ok(!(await recovered.bridge.call("dsh_finish", { task_id: task.id, action: "discard" })).isError);
+  }
+});
+test("原地任务父子目录互斥、收尾中仍占用且禁止创建 Agent 后执行命令", async t => {
+  const base = configFor(temporary(t)), config = { ...base, security: { ...base.security, enable_pwsh: true } }, root = config.allowed_workspaces[0], child = path.join(root, "sub"); fs.mkdirSync(child);
+  const api = services(config), task = await api.manager.create(config, child);
+  await assert.rejects(api.manager.create(config, root), { code: "TASK_CONFLICT" }); await assert.rejects(api.manager.create(config, child), { code: "TASK_CONFLICT" });
+  await api.manager.dispose(); const recovered = services(config); await recovered.manager.recover(config); assert.equal(recovered.mock.counters().created, 0);
+  assert.match(textOf(await recovered.bridge.call("dsh_pwsh", { task_id: task.id, command: "Get-Date", description: "原地不准执行" })), /PWSH_IN_PLACE_FORBIDDEN/); assert.equal(recovered.mock.counters().created, 0);
+  recovered.manager.get(task.id, config).cleanupAction = "keep";
+  await assert.rejects(recovered.manager.create(config, root), { code: "TASK_CONFLICT" }); await recovered.manager.finishTask(config, task.id, "keep");
+  const parent = await recovered.manager.create(config, root); await assert.rejects(recovered.manager.create(config, child), { code: "TASK_CONFLICT" }); await recovered.manager.finishTask(config, parent.id, "keep");
+});
+test("workspace_list 返回双模式能力、坏目录独立容错及旧 Worktree 索引兼容", async t => {
+  const directory = temporary(t), base = configFor(directory), config = { ...base, security: { ...base.security, enable_pwsh: true } }, root = config.allowed_workspaces[0], plain = path.join(directory, "plain"); fs.mkdirSync(plain); await initRepo(config);
+  const missing = path.join(directory, "missing"), combined = { ...config, allowed_workspaces: [root, plain, missing], writable_workspaces: [root, plain], readonly_workspaces: [missing] }, api = services(combined);
+  const reply = await api.bridge.call("workspace_list", {}); assert.ok(!reply.isError, textOf(reply));
+  const listed = JSON.parse(textOf(reply)) as { workspaces: Array<{ git: string; edit_mode: string; access_label: string; pwsh_available: boolean; note?: string }> };
+  assert.equal(listed.workspaces[0].edit_mode, "worktree"); assert.equal(listed.workspaces[0].pwsh_available, true); assert.equal(listed.workspaces[1].edit_mode, "in-place-backup"); assert.equal(listed.workspaces[1].pwsh_available, false); assert.ok(listed.workspaces[2].note);
+  const task = await api.manager.create(config, root); await api.manager.dispose();
+  const { mode: _mode, ...oldRecord } = task; const { handle: _handle, ...diskRecord } = oldRecord;
+  atomicJson(path.join(config.projectRoot, "data", "tasks.json"), [diskRecord]);
+  const restored = services(config); await restored.manager.recover(config); assert.equal(restored.manager.list()[0].mode, "worktree"); assert.equal(restored.mock.counters().created, 1); await restored.manager.finishTask(config, task.id, "discard");
 });
 function oauthSettings(config: BridgeConfig): OAuthSettings {
   return { baseUrl: config.server.public_base_url, adminSecret: config.env.adminSecret, clientId: config.env.clientId, clientSecret: config.env.clientSecret, allowedRedirectUris: config.oauth.allowed_redirect_uris, allowDynamicRegistration: true, accessTokenTtlHours: 720 };

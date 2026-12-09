@@ -60,7 +60,7 @@ Remove-Item $msi -Force -ErrorAction SilentlyContinue
 if ($p.ExitCode -ne 0) { throw "Tailscale 安装失败，退出码: $($p.ExitCode)" }
 ```
 
-### Step 3：编译构建、跑通 15 组安全测试并初始化零额度环境（Agent 自动执行）
+### Step 3：编译构建、跑通 35 组安全测试并初始化零额度环境（安装流程获授权时执行）
 
 按顺序执行：
 
@@ -71,7 +71,7 @@ npm test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 ```
 
-- 必须确认 `dist\plugin.js` 已生成、`npm test` 全部 **15 组测试 `pass 15 / fail 0`**，且 `init_env.ps1` 输出 `独立 profile 配置自检通过；未修改 desktop profile`。
+- 验收目标：`dist\plugin.js` 已生成、`npm test` 全部 **35 组测试 `pass 35 / fail 0`**，且 `init_env.ps1` 输出 `独立 profile 配置自检通过；未修改 desktop profile`。
 - 注意：不要加 `-Force` 重跑已有 `.env`，除非用户明确要求重置全部本机密钥。
 
 ### Step 4：检查 Tailscale 登录状态与开启 Funnel `8787` 映射
@@ -124,7 +124,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 ### Step 7：按需配置工作区白名单与加固（可选）
 
-- 若用户告知了要授权给 Gemini 读写的本地 Git 仓库路径（必须是已存在且至少有一次初始提交的 Git 仓库根目录，且不属于系统/主目录/凭据禁入目录），将其写入 `config.yaml` 的 `allowed_workspaces`（保持 UTF-8 带 BOM），**无需重启服务即刻热生效**。
+- 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改）或 `allowed_workspaces.read_only`（只读不改），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。
+- 可写目录中，有提交的 Git 仓库根目录自动使用外部 Worktree；普通目录或无提交仓库使用单文件备份后原地修改（禁止远程命令）。Git 子目录与异常元数据拒绝创建编辑任务；嵌套条目按最长路径匹配，同路径只读优先。
+- 切回只读后已有任务仍可读取、审阅和收尾；移出白名单后任务保留但暂停访问，重新加入后收尾。配置热加载失败时所有编辑和命令熔断，旧快照仍可只读使用。原地 `discard` 先全量零写入预检，外部改动冲突必须人工处理或改用 `keep`；原地 `keep` 忽略 `commit_message` 并清理备份。
 - 询问用户是否需要：
   1. 将 `config.yaml` 中 `oauth.allow_dynamic_registration` 设为 `false`（锁死后续陌生客户端动态注册）；
   2. 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\register_autostart.ps1` 注册无窗后台自启（默认 `-Mode OnGemini` 随 `Gemini.exe` 打开自动拉起桥接、退出 10 秒后自动回收整棵进程树，通过 `HKCU\...\Run` + `conhost.exe --headless` 实现无需管理员权限、不依赖 Win11 已弃用的 `.vbs`、登录零闪屏；也可传 `-Mode Always` 常驻，同时需确保 Tailscale 客户端自身保持登录运行）。

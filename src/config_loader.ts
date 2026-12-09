@@ -4,14 +4,14 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig } from "./types.js";
+import type { BridgeConfig, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const REQUIRED_BLOCKS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pfx", "**/.credentials.yaml", "**/*secret*", "**/.git/**"];
 const schema = z.object({
   server: z.object({ host: z.enum(["127.0.0.1", "::1"]), port: z.number().int().min(1).max(65535), public_base_url: z.string() }),
-  allowed_workspaces: z.array(z.string().min(1)),
+  allowed_workspaces: z.union([z.array(z.string().min(1)), z.object({ read_write: z.array(z.string().min(1)).nullish(), read_only: z.array(z.string().min(1)).nullish() }).strict()]),
   security: z.object({ blocked_file_patterns: z.array(z.string()), history_scope: z.enum(["allowed_only", "all"]), enable_pwsh: z.boolean() }),
   isolation: z.object({ worktree_root: z.string().min(1), branch_prefix: z.string().regex(/^task\/[A-Za-z0-9_-]+$/) }),
   oauth: z.object({ allow_dynamic_registration: z.boolean(), access_token_ttl_hours: z.number().positive().max(8760), allowed_redirect_uris: z.array(z.string().url()) })
@@ -138,15 +138,52 @@ export function requireWorkspace(config: BridgeConfig, requested: string): strin
   if (!config.allowed_workspaces.some(root => isWithin(root, physical))) throw new BridgeError("WORKSPACE_DENIED", "该工作区尚未加入 config.yaml 的 allowed_workspaces。");
   return fs.realpathSync.native(physical);
 }
+// 目录权限按显式条目的最长路径匹配；同长度只读优先。
+export function workspaceAccess(config: BridgeConfig, physicalPath: string): WorkspaceAccess | undefined {
+  const target = normalizedPath(physicalPath);
+  const writable = config.writable_workspaces ?? [];
+  const readonly = config.readonly_workspaces ?? config.allowed_workspaces.filter(root => !writable.some(item => normalizedPath(item) === normalizedPath(root)));
+  let length = -1, access: WorkspaceAccess | undefined;
+  for (const [roots, mode] of [[writable, "read-write"], [readonly, "read-only"]] as const) {
+    for (const root of roots) {
+      const normalized = normalizedPath(root);
+      if (isWithin(normalized, target) && (normalized.length > length || normalized.length === length && mode === "read-only")) {
+        length = normalized.length; access = mode;
+      }
+    }
+  }
+  return access;
+}
+// 支持尚未存在的文件；目录入口仍先调用 requireWorkspace 确认目录存在。
+export function requireWritable(config: BridgeConfig, requestedOrPhysical: string): string {
+  const physical = realPathAllowMissing(expandPath(requestedOrPhysical));
+  if (isForbiddenWorkspacePath(physical, config.projectRoot)) throw new BridgeError("WORKSPACE_FORBIDDEN", "该目录属于硬性禁入目录。");
+  if (!config.allowed_workspaces.some(root => isWithin(root, physical))) throw new BridgeError("WORKSPACE_DENIED", "该工作区尚未加入 config.yaml 的 allowed_workspaces。");
+  if (workspaceAccess(config, physical) !== "read-write") throw new BridgeError("WORKSPACE_READ_ONLY", "该目录在 config.yaml 中为只读不改；需要修改请移到 allowed_workspaces.read_write。");
+  return physical;
+}
+export function assertStoreRoot(config: Pick<BridgeConfig, "projectRoot" | "allowed_workspaces"> & { isolation: { readonly worktree_root: string } }, storeRoot = config.isolation.worktree_root): string {
+  try {
+    const physical = realPathAllowMissing(expandPath(storeRoot));
+    if (!isForbiddenWorkspacePath(physical, config.projectRoot, process.env, true) && !isWithin(config.projectRoot, physical) && !config.allowed_workspaces.some(root => isWithin(root, physical) || isWithin(physical, root))) return physical;
+  } catch { /* 统一把无效路径、缺失环境变量和目录校验失败作为托管区错误。 */ }
+  throw new BridgeError("WORKTREE_INVALID", "托管区必须位于桥接项目及所有白名单之外，且不能使用系统、凭据或磁盘根目录。");
+}
 export class ConfigLoader {
   private signature = "";
+  private failedSignature?: string;
+  private loadError?: string;
   private snapshot?: BridgeConfig;
+  lastError = (): string | undefined => this.loadError;
   constructor(private readonly root = PROJECT_ROOT, private readonly warn: (message: string) => void = console.warn) {}
   getConfigSnapshot = (): BridgeConfig => {
+    let attemptedSignature = "unreadable";
     try {
       const yamlPath = path.join(this.root, "config.yaml"), envPath = path.join(this.root, ".env");
       const signature = [yamlPath, envPath].map(file => { const s = fs.statSync(file); return `${s.mtimeMs}:${s.ctimeMs}:${s.size}`; }).join("/");
-      if (signature === this.signature && this.snapshot) return this.snapshot;
+      attemptedSignature = signature;
+      if (signature === this.failedSignature && this.snapshot) return this.snapshot;
+      if (signature === this.signature && this.snapshot && !this.loadError) return this.snapshot;
       const raw = schema.parse(parse(fs.readFileSync(yamlPath, "utf8").replace(/^\uFEFF/, "")));
       const env = parseEnv(fs.readFileSync(envPath, "utf8"));
       if (Object.keys(env).some(key => key.toUpperCase().startsWith("DSH_"))) throw new BridgeError("ENV_FORBIDDEN_KEY", "dsh 启动器禁止在 .env 中声明 DSH_ 前缀变量；只读历史目录覆盖请改用 SESSIONS_HOME，或通过系统环境变量设置 DSH_HOME。");
@@ -159,15 +196,22 @@ export class ConfigLoader {
       if (mode !== "oauth" && mode !== "bearer") throw new BridgeError("AUTH_INVALID", "AUTH_MODE 只允许 oauth 或 bearer。");
       for (const key of ["ADMIN_APPROVAL_SECRET", "OAUTH_CLIENT_SECRET", "STATIC_BEARER_TOKEN"]) if (!/^[a-fA-F0-9]{64}$/.test(env[key] ?? "")) throw new BridgeError("SECRET_INVALID", `请运行 init_env.ps1 初始化 ${key}，必须为 32 字节随机十六进制值。`);
       if (!env.OAUTH_CLIENT_ID) throw new BridgeError("CLIENT_INVALID", "缺少 OAUTH_CLIENT_ID，请初始化环境。");
-      const roots = raw.allowed_workspaces.map(item => {
+      const legacy = Array.isArray(raw.allowed_workspaces);
+      const groups = Array.isArray(raw.allowed_workspaces) ? { read_only: raw.allowed_workspaces, read_write: [] } : raw.allowed_workspaces;
+      const normalizeRoots = (items: readonly string[]): string[] => [...new Map(items.map(item => {
         const expanded = expandPath(item);
         if (isForbiddenWorkspacePath(expanded, this.root)) throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
         if (!fs.statSync(expanded).isDirectory()) throw new BridgeError("WORKSPACE_INVALID", "白名单条目必须为存在的目录。");
-        return fs.realpathSync.native(expanded);
-      });
-      const worktreeRoot = realPathAllowMissing(expandPath(raw.isolation.worktree_root));
-      if (isForbiddenWorkspacePath(worktreeRoot, this.root, process.env, true)) throw new BridgeError("WORKTREE_INVALID", "Worktree 托管区不能使用系统、凭据、自身项目或磁盘根目录。");
-      if (isWithin(this.root, worktreeRoot) || roots.some(root => isWithin(root, worktreeRoot) || isWithin(worktreeRoot, root))) throw new BridgeError("WORKTREE_INVALID", "Worktree 托管区必须位于桥接项目及所有白名单项目之外。");
+        const physical = fs.realpathSync.native(expanded);
+        return [normalizedPath(physical), physical] as const;
+      })).values()];
+      const readonlyRoots = normalizeRoots(groups.read_only ?? []);
+      const readonlyKeys = new Set(readonlyRoots.map(normalizedPath));
+      const requestedWritable = normalizeRoots(groups.read_write ?? []);
+      const overlap = requestedWritable.some(root => readonlyKeys.has(normalizedPath(root)));
+      const writableRoots = requestedWritable.filter(root => !readonlyKeys.has(normalizedPath(root)));
+      const roots = [...new Map([...readonlyRoots, ...writableRoots].map(root => [normalizedPath(root), root])).values()];
+      const worktreeRoot = assertStoreRoot({ projectRoot: this.root, allowed_workspaces: roots, isolation: { worktree_root: raw.isolation.worktree_root } });
       for (const uri of raw.oauth.allowed_redirect_uris) {
         const url = new URL(uri);
         if (url.protocol !== "https:" || url.hash || url.username || url.password || uri.includes("*")) throw new BridgeError("REDIRECT_INVALID", "回调地址必须是无通配符、无片段、无凭据的精确 HTTPS 地址。");
@@ -176,16 +220,23 @@ export class ConfigLoader {
         projectRoot: this.root, configPath: yamlPath,
         server: Object.freeze({ host, port, public_base_url: base.replace(/\/$/, "") }),
         allowed_workspaces: Object.freeze(roots),
+        writable_workspaces: Object.freeze(writableRoots),
+        readonly_workspaces: Object.freeze(readonlyRoots),
         security: Object.freeze({ ...raw.security, blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]) }),
         isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot }),
         oauth: Object.freeze({ ...raw.oauth, allowed_redirect_uris: Object.freeze(raw.oauth.allowed_redirect_uris) }),
         env: Object.freeze({ authMode: mode, adminSecret: env.ADMIN_APPROVAL_SECRET, clientId: env.OAUTH_CLIENT_ID, clientSecret: env.OAUTH_CLIENT_SECRET, staticToken: env.STATIC_BEARER_TOKEN, dshHome: expandPath(env.SESSIONS_HOME || process.env.DSH_HOME || path.join(process.env.USERPROFILE ?? os.homedir(), ".dsh")) })
       };
       this.snapshot = Object.freeze(snapshot); this.signature = signature;
+      this.loadError = undefined; this.failedSignature = undefined;
+      if (legacy) this.warn("allowed_workspaces 旧数组格式已按只读加载；请迁移到 read_write / read_only 两档配置。");
+      if (overlap) this.warn("同一物理工作区同时出现在两档配置中，已按只读优先移出 read_write。");
       return this.snapshot;
     } catch (error) {
+      this.loadError = redact(error instanceof BridgeError ? error.message : "文件不可读或配置格式不合法");
       if (!this.snapshot) throw error;
-      this.warn(`配置热加载失败，继续使用上一次合法快照：${redact(error instanceof BridgeError ? error.message : "文件不可读或配置格式不合法")}`);
+      if (this.failedSignature !== attemptedSignature) this.warn(`配置热加载失败，继续使用上一次合法快照，写操作已暂停：${this.loadError}`);
+      this.failedSignature = attemptedSignature;
       return this.snapshot;
     }
   };
