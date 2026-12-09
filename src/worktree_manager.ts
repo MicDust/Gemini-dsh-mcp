@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { AgentHandle, BridgeConfig, DshContext, SandboxMode } from "./types.js";
 import { assertFileAllowed, assertStoreRoot, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
-import { atomicJson, BridgeError, paginate, SerialQueue } from "./common.js";
+import { atomicJson, BridgeError, KeyedQueue, paginate } from "./common.js";
 import { assertBackupBinding, finishInPlaceTask, initBackupStore, reconcilePending, reviewInPlaceTask } from "./in_place_backup.js";
 import { deletePlannedNodes, prepareDelete, type DeleteResult } from "./safe_delete.js";
 
@@ -118,7 +118,7 @@ export function newFileHunk(relPath: string, physicalFile: string, symbolic = fa
 export class WorktreeManager {
   private readonly tasks = new Map<string, ActiveTask>();
   private readonly commandAgents = new Map<string, CommandAgentEntry>();
-  private readonly queue = new SerialQueue();
+  private readonly poolLock = new KeyedQueue();
   constructor(private readonly ctx: DshContext, private readonly indexPath: string) {}
   list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, ...record }) => ({ ...record })); }
   activeHandles(): Array<{ task: TaskRecord; handle: AgentHandle }> {
@@ -131,24 +131,26 @@ export class WorktreeManager {
     ];
   }
   async createCommandAgent(cwd: string, workspace: string, mode: SandboxMode, reserveBackgroundSlot = false): Promise<CommandAgentEntry> {
-    if (reserveBackgroundSlot && this.commandAgents.size >= 16) {
-      for (const [key, entry] of this.commandAgents) {
-        const busy = this.ctx.jobs.list(entry.handle.agent).some(job => job.status === "running" || job.status === "stopping");
-        if (!busy) {
-          this.commandAgents.delete(key);
-          await entry.handle.dispose();
-          if (this.commandAgents.size < 16) break;
+    return this.poolLock.run("command-pool", async () => {
+      if (reserveBackgroundSlot && this.commandAgents.size >= 16) {
+        for (const [key, entry] of this.commandAgents) {
+          const busy = this.ctx.jobs.list(entry.handle.agent).some(job => job.status === "running" || job.status === "stopping");
+          if (!busy) {
+            this.commandAgents.delete(key);
+            await entry.handle.dispose();
+            if (this.commandAgents.size < 16) break;
+          }
         }
+        if (this.commandAgents.size >= 16) throw new BridgeError("TASK_LIMIT", "无任务后台命令会话已达到 16 个上限，请先通过 dsh_job 结束已有后台命令。");
       }
-      if (this.commandAgents.size >= 16) throw new BridgeError("TASK_LIMIT", "无任务后台命令会话已达到 16 个上限，请先通过 dsh_job 结束已有后台命令。");
-    }
-    const id = randomUUID();
-    const handle = await this.ctx.agents.create({
-      sessionId: `gemini-bridge-cmd-${id}`,
-      meta: { cwd },
-      setup: (_agentCtx, agent) => { agent.session.append("sandbox/mode", { mode }); }
+      const id = randomUUID();
+      const handle = await this.ctx.agents.create({
+        sessionId: `gemini-bridge-cmd-${id}`,
+        meta: { cwd },
+        setup: (_agentCtx, agent) => { agent.session.append("sandbox/mode", { mode }); }
+      });
+      return { id, workspace, mode, createdAt: Date.now(), handle };
     });
-    return { id, workspace, mode, createdAt: Date.now(), handle };
   }
   retainCommandAgent(entry: CommandAgentEntry): void {
     this.commandAgents.set(entry.id, entry);
@@ -199,10 +201,11 @@ export class WorktreeManager {
     if ([...directories].some(name => !tracked.has(name))) console.warn("发现无索引的托管目录；未擅自删除，请在本机检查遗留任务。");
   }
   async create(config: BridgeConfig, workspace: string, label = "修改任务"): Promise<ActiveTask> {
-    if (this.list().filter(task => task.state === "active").length >= 32) throw new BridgeError("TASK_LIMIT", "活跃编辑任务已达到 32 个，请先收尾已有任务。");
     const root = requireWorkspace(config, workspace);
     requireWritable(config, root);
     const git = await probeGit(root);
+    // 并发创建不同工作区任务时此上限为软上限；放在此处可保证原地模式检查与 tasks.set 之间无 await。
+    if (this.list().filter(task => task.state === "active").length >= 32) throw new BridgeError("TASK_LIMIT", "活跃编辑任务已达到 32 个，请先收尾已有任务。");
     if (git.kind === "inside") throw new BridgeError("GIT_ROOT_REQUIRED", "编辑工作区属于 Git 仓库子目录；请传入该 Git 仓库根目录以启用隔离副本，不可绕过隔离原地修改。");
     if (git.kind === "unknown") throw new BridgeError("GIT_STATE_UNKNOWN", "无法安全识别该目录的 Git 仓库状态（仓库元数据可能损坏或受限），已拒绝创建编辑任务。");
     if (git.kind === "none" || git.kind === "unborn") {
@@ -250,13 +253,16 @@ export class WorktreeManager {
     if (normalizedPath(resolve(task.realWorktreeGitDir)) !== normalizedPath(task.realWorktreeGitDir)) throw new BridgeError("TASK_GITDIR_CHANGED", "任务 gitdir 已被替换。");
     return task;
   }
+  peek(taskId: string): { mode: TaskRecord["mode"]; workspace: string } | undefined {
+    const task = this.tasks.get(taskId);
+    return task ? { mode: task.mode, workspace: task.workspace } : undefined;
+  }
   async ensureHandle(task: ActiveTask): Promise<AgentHandle> {
     if (task.cleanupAction) throw new BridgeError("TASK_FINISHING", "任务正在收尾，仅可重试相同的 dsh_finish 操作。");
     if (task.mode === "in-place" && !fs.existsSync(path.join(task.backupDir, "manifest.json"))) throw new BridgeError("BACKUP_MISSING", "任务备份清单缺失，请用 dsh_finish(action=\"keep\") 释放任务。");
     if (!task.handle) task.handle = await createAgent(this.ctx, task);
     return task.handle;
   }
-  exclusive<T>(action: () => Promise<T>): Promise<T> { return this.queue.run(action); }
   private async safeChanges(task: WorktreeTask, config: BridgeConfig): Promise<Array<{ status: string; file: string }>> {
     const changes = parseStatusZ(await runSafeHostGit(task, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
     for (const item of changes) {

@@ -2,9 +2,9 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentHandle, BridgeConfig, ConfigProvider, DshContext, DshToolResult, SandboxMode, ToolReply } from "./types.js";
+import type { AgentHandle, BridgeConfig, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolReply } from "./types.js";
 import { assertFileAllowed, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
-import { BridgeError, capOutput, errorCode, errorText, redact } from "./common.js";
+import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
 import { executeWorktreeDelete, gitExec, probeGit, WorktreeManager } from "./worktree_manager.js";
 import { assertSafeInPlaceTarget, executeInPlaceDelete, prepareInPlaceWrite } from "./in_place_backup.js";
 import { HistoryReader } from "./history_reader.js";
@@ -12,6 +12,8 @@ import { AuditLogger } from "./audit_logger.js";
 import { assertDeletePath } from "./safe_delete.js";
 import { listSkills, loadSkill, readSkillFile } from "./skill_reader.js";
 
+const LOCK_WAIT_MS = 8_000;
+const BATCH_TIME_BUDGET_MS = 25_000;
 const workspace = z.string().min(1).max(4096), taskId = z.string().uuid();
 const inspectOp = z.object({ kind: z.enum(["glob", "grep", "read"]), pattern: z.string().max(4096).optional(), file_path: z.string().max(4096).optional(), include: z.string().max(1024).optional(), offset: z.number().int().positive().optional(), limit: z.number().int().positive().max(10000).optional() }).strict();
 const editOp = z.object({ kind: z.enum(["edit", "write", "delete"]), file_path: z.string().min(1).max(4096), old_string: z.string().optional(), new_string: z.string().optional(), content: z.string().optional(), replace_all: z.boolean().optional(), recursive: z.boolean().optional() }).strict();
@@ -25,8 +27,8 @@ export const toolShapes = {
     file_path: z.string().min(1).max(4096).optional(),
     page: z.number().int().positive().default(1)
   },
-  dsh_inspect: { workspace, task_id: taskId.optional(), ops: z.array(inspectOp).min(1).max(8) },
-  dsh_edit: { workspace, task_id: taskId.optional(), label: z.string().max(120).optional(), ops: z.array(editOp).min(1).max(8) },
+  dsh_inspect: { workspace, task_id: taskId.optional(), ops: z.array(inspectOp).min(1).max(16) },
+  dsh_edit: { workspace, task_id: taskId.optional(), label: z.string().max(120).optional(), ops: z.array(editOp).min(1).max(16) },
   dsh_review: { task_id: taskId, file_path: z.string().max(4096).optional(), page: z.number().int().positive().default(1) },
   dsh_finish: { task_id: taskId, action: z.enum(["keep", "discard"]), commit_message: z.string().min(1).max(4096).optional() },
   dsh_history: { action: z.enum(["list", "read"]), session_id: z.string().max(512).optional(), workspace_filter: workspace.optional(), limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().nonnegative().default(0) },
@@ -37,17 +39,19 @@ export type ToolName = keyof typeof toolShapes;
 export const descriptions: Record<ToolName, string> = {
   dsh_skill: "只读列出、搜索或按需加载本机 ~/.agents/skills（及指定工作区 .agents/skills）中的技能说明与附属参考文件；不修改技能库，也不直接执行脚本。",
   workspace_list: "列出工作区的可读可改/只读不改权限、分档命令开关、Git 状态、编辑模式与活跃任务；配置错误时提示写入暂停。",
-  dsh_inspect: "批量读取、搜索或列出文件，最多八步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。",
+  dsh_inspect: "批量读取、搜索或列出文件，最多十六步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。",
   dsh_edit: "支持 edit、write、delete；删除非空目录须 recursive: true。有提交的 Git 根目录在外部 Worktree 隔离副本内生效，空目录不受 Git 跟踪；普通或无提交目录删前备份文件与原目录结构并原地删除。首次返回 task_id，后续复用；嵌套只读目录禁止修改或删除。",
   dsh_review: "分页审阅 Worktree 或原地备份任务的状态与差异，包含新建、文件/目录删除和外部改动提示；Git 不跟踪空目录，原地删除可审阅备份补丁与目录记录；切回只读后仍可审阅。",
   dsh_finish: "Worktree 的文件删除保留为快照分支且不自动合并，空目录不受 Git 跟踪；原地任务 keep 保留改动并删除备份，discard 在全量冲突预检后还原原文件内容与已删除的原有空目录；只读任务仍可收尾。",
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
-  dsh_pwsh: "按工作区所在档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）：可读可改档支持 Worktree 隔离副本与非 Git 原地目录（无 task_id 的已提交 Git 仓库默认用只读沙盒防直改主分支，命令自身产生的非 dsh_edit 文件改动不由任务备份回滚）；只读档开启后以只读沙盒运行。长命令请后台执行。",
+  dsh_pwsh: "按工作区所在档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）：可读可改档支持 Worktree 隔离副本与非 Git 原地目录（无 task_id 的已提交 Git 仓库默认用只读沙盒防直改主分支，命令自身产生的非 dsh_edit 文件改动不由任务备份回滚）；只读档开启后以只读沙盒运行。前台最多等 timeout_ms（≤30 秒），没跑完自动转后台并返回 job_id，用 dsh_job 查看或停止。",
   dsh_job: "查看仍在白名单内的本桥接任务或无任务命令后台进程与增量输出；即使目录已移出白名单，仍可停止本桥接所属后台进程。"
 };
 export class ToolBridge {
   readonly history = new HistoryReader();
   private readonly audit: AuditLogger;
+  private readonly locks = new KeyedQueue();
+  private readonly inFlight = new Set<Promise<unknown>>();
   private closing = false;
   private readonly shutdownController = new AbortController();
   constructor(private readonly ctx: DshContext, readonly manager: WorktreeManager, private readonly getConfig: ConfigProvider, private readonly configError: () => string | undefined = () => undefined) {
@@ -68,13 +72,54 @@ export class ToolBridge {
     }
     return result;
   }
+  // 按资源范围划分锁：纯只读与全局查询不加锁，原地任务锁根工作区，Worktree 任务按任务加锁（仅收尾时兼锁工作区以保护共享 .git）。
+  private lockKeys(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): string[] {
+    const rootKey = (target: string): string => {
+      const matches = config.allowed_workspaces.filter(root => isWithin(root, target));
+      const shortest = matches.sort((a, b) => normalizedPath(a).length - normalizedPath(b).length)[0];
+      return `ws:${normalizedPath(shortest ?? target)}`;
+    };
+    if (typeof args.task_id === "string" && ["dsh_inspect", "dsh_edit", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
+      const task = this.manager.peek(args.task_id);
+      if (!task) return [`task:${args.task_id}`];
+      if (task.mode === "in-place") return [rootKey(task.workspace)];
+      return tool === "dsh_finish" ? [rootKey(task.workspace), `task:${args.task_id}`] : [`task:${args.task_id}`];
+    }
+    if (tool === "dsh_edit" || tool === "dsh_pwsh") {
+      try { return [rootKey(requireWorkspace(config, String(args.workspace ?? "")))]; }
+      catch { return []; }
+    }
+    return [];
+  }
+  private async runPwshJob(agent: DshAgent, workdir: string, args: { command: string; description: string; timeout_ms: number; run_in_background: boolean }): Promise<{ text: string; detached: boolean }> {
+    const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "pwsh", arguments: { command: args.command, description: args.description, workdir, run_in_background: true }, agent, signal: this.signal(30000) }));
+    const jobId = result.value && typeof result.value === "object" ? (result.value as Record<string, unknown>).jobId : undefined;
+    if (typeof jobId !== "string" || !jobId) throw new BridgeError("JOB_START_FAILED", "后台命令未返回任务编号。");
+    const waitMs = args.run_in_background ? 0 : args.timeout_ms;
+    const snapshot = waitMs > 0
+      ? await this.ctx.jobs.wait(jobId, waitMs, agent, this.signal(waitMs + 1000))
+      : this.ctx.jobs.get(jobId, agent);
+    const body = stripSpill(this.ctx.jobs.read(jobId, agent).text) || "(无输出)";
+    if (snapshot.status === "running" || snapshot.status === "stopping") {
+      const seconds = waitMs % 1000 === 0 ? String(waitMs / 1000) : (waitMs / 1000).toFixed(1);
+      const reason = args.run_in_background ? "已在后台启动。" : `命令运行超过 ${seconds} 秒，已自动转入后台继续运行（不会被自动终止）。`;
+      return { detached: true, text: `后台任务 job_id: ${jobId}\n${reason}\n已有输出：\n${body}\n提示：请调用 dsh_job(action="output", job_id="${jobId}") 查看后续输出，或调用 dsh_job(action="kill", job_id="${jobId}") 停止。` };
+    }
+    let marker = "";
+    if (snapshot.status === "completed") {
+      const match = /^exit code:\s*(-?\d+)/i.exec(snapshot.detail || "");
+      if (match && Number(match[1]) !== 0) marker = `[退出码：${match[1]}]`;
+    } else if (snapshot.status === "killed") marker = `[已被终止：${snapshot.detail || "已终止"}]`;
+    else if (snapshot.status === "failed") marker = `[执行失败：${snapshot.detail || "执行失败"}]`;
+    return { detached: false, text: marker ? `${body}\n${marker}` : body };
+  }
   private async runTemporaryPwsh(cwd: string, policyWorkspace: string, workdir: string, sandboxMode: SandboxMode, args: { command: string; description: string; timeout_ms: number; run_in_background: boolean }): Promise<string> {
-    const cmdEntry = await this.manager.createCommandAgent(cwd, policyWorkspace, sandboxMode, args.run_in_background);
+    const cmdEntry = await this.manager.createCommandAgent(cwd, policyWorkspace, sandboxMode, true);
     let retained = false;
     try {
-      const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "pwsh", arguments: { command: args.command, description: args.description, workdir, timeoutMs: args.timeout_ms, run_in_background: args.run_in_background }, agent: cmdEntry.handle.agent, signal: this.signal(args.run_in_background ? 30000 : args.timeout_ms + 1000) }));
-      if (args.run_in_background) { this.manager.retainCommandAgent(cmdEntry); retained = true; }
-      return stripSpill(result.content.map(block => block.text).join("\n")) + (args.run_in_background ? "\n后台任务：" + JSON.stringify(this.ctx.jobs.list(cmdEntry.handle.agent)) : "");
+      const result = await this.runPwshJob(cmdEntry.handle.agent, workdir, args);
+      if (result.detached) { this.manager.retainCommandAgent(cmdEntry); retained = true; }
+      return result.text;
     } finally {
       if (!retained) await cmdEntry.handle.dispose();
     }
@@ -120,8 +165,14 @@ export class ToolBridge {
       const target = task ? task.mode === "worktree" ? task.worktreeDir : task.workspace : root;
       const handle = task ? await this.manager.ensureHandle(task) : await this.ctx.agents.create({ sessionId: `gemini-bridge-read-${randomUUID()}`, meta: { cwd: target }, setup: (_ctx, agent) => { agent.session.append("sandbox/mode", { mode: "read-only" }); } });
       try {
+        const started = performance.now();
         const output: string[] = [];
-        for (const op of args.ops) {
+        for (let index = 0; index < args.ops.length; index++) {
+          if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
+            output.push(`本批耗时已接近上限，已停止后续操作；请从第 ${index + 1} 个操作重新提交剩余 ops。`);
+            break;
+          }
+          const op = args.ops[index];
           let params: Record<string, unknown>;
           if (op.kind === "read") {
             if (!op.file_path) throw new BridgeError("ARGUMENT_REQUIRED", "read 必须提供 file_path。");
@@ -147,8 +198,8 @@ export class ToolBridge {
               }).join("\n");
             } else text = sanitizeSearchOutput(text, target, config.security.blocked_file_patterns, config.projectRoot, Boolean(task));
           }
-          output.push(`操作 ${output.length + 1}（${op.kind}）：\n${stripSpill(text)}`);
-          if (Buffer.byteLength(output.join("\n")) > 19 * 1024) { output.push(`本批已停止后续操作；请从第 ${output.length} 个操作重新提交剩余 ops。`); break; }
+          output.push(`操作 ${index + 1}（${op.kind}）：\n${stripSpill(text)}`);
+          if (Buffer.byteLength(output.join("\n")) > MAX_OUTPUT_BYTES - 1024 && index + 1 < args.ops.length) { output.push(`本批已停止后续操作；请从第 ${index + 2} 个操作重新提交剩余 ops。`); break; }
         }
         return output.join("\n\n");
       } finally { if (!task) await handle.dispose(); }
@@ -174,8 +225,15 @@ export class ToolBridge {
       let handle: AgentHandle;
       try { handle = await this.manager.ensureHandle(task); }
       catch (error) { throw new BridgeError(errorCode(error), lines.join("\n") + "\n" + errorText(error)); }
+      const started = performance.now();
       let failures = 0;
-      for (const op of args.ops) {
+      for (let index = 0; index < args.ops.length; index++) {
+        const op = args.ops[index];
+        if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
+          failures++;
+          lines.push(`未执行：${op.file_path}（本批耗时已接近上限，请重新提交该操作）`);
+          continue;
+        }
         try {
           if (op.kind === "delete") {
             const checkJobs = () => {
@@ -233,8 +291,7 @@ export class ToolBridge {
         if (!workspacePwshEnabled(config, policyPath)) throw new BridgeError("PWSH_DISABLED", `当前工作区所在的 ${access === "read-write" ? "read_write" : "read_only"} 档位未开启 enable_pwsh。`);
         if (access === "read-write") {
           const handle = await this.manager.ensureHandle(task);
-          const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "pwsh", arguments: { command: args.command, description: args.description, workdir, timeoutMs: args.timeout_ms, run_in_background: args.run_in_background }, agent: handle.agent, signal: this.signal(args.run_in_background ? 30000 : args.timeout_ms + 1000) }));
-          return stripSpill(result.content.map(block => block.text).join("\n")) + (args.run_in_background ? "\n后台任务：" + JSON.stringify(this.ctx.jobs.list(handle.agent)) : "");
+          return (await this.runPwshJob(handle.agent, workdir, args)).text;
         }
         return this.runTemporaryPwsh(baseDir, task.workspace, workdir, "read-only", args);
       }
@@ -277,7 +334,10 @@ export class ToolBridge {
         if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，已取消尚未开始的工具调用。");
         return this.execute(this.getConfig(), tool, checked);
       };
-      const text = await this.manager.exclusive(operation);
+      const running = this.locks.runAll(this.lockKeys(this.getConfig(), tool, checked), operation, LOCK_WAIT_MS);
+      this.inFlight.add(running);
+      let text: string;
+      try { text = await running; } finally { this.inFlight.delete(running); }
       reply = { content: [{ type: "text", text: capOutput(redact(text)) }] };
     } catch (error) {
       code = error instanceof z.ZodError ? "ARGUMENT_INVALID" : errorCode(error);
@@ -288,5 +348,5 @@ export class ToolBridge {
     return reply;
   }
   stopAccepting(): void { this.closing = true; this.shutdownController.abort(new Error("桥接服务正在关闭。")); }
-  async dispose(): Promise<void> { this.stopAccepting(); await this.manager.exclusive(() => this.manager.dispose()); }
+  async dispose(): Promise<void> { this.stopAccepting(); await Promise.allSettled([...this.inFlight]); await this.manager.dispose(); }
 }

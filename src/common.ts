@@ -2,7 +2,7 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
-export const MAX_OUTPUT_BYTES = 20 * 1024;
+export const MAX_OUTPUT_BYTES = 48 * 1024;
 export class BridgeError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
 }
@@ -64,11 +64,30 @@ export function atomicJson(file: string, value: unknown): void {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
   }
 }
-export class SerialQueue {
-  private tail: Promise<unknown> = Promise.resolve();
-  run<T>(action: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(action, action);
-    this.tail = next.catch(() => undefined);
-    return next;
+export class KeyedQueue {
+  private readonly tails = new Map<string, Promise<void>>();
+  // 同一 key 串行执行，不同 key 并行执行；等待超时则放弃本次执行，避免排队卡死后续请求。
+  run<T>(key: string, action: () => Promise<T>, maxWaitMs?: number): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    return new Promise<T>((resolve, reject) => {
+      let state: "waiting" | "running" | "abandoned" = "waiting";
+      const timer = maxWaitMs === undefined ? undefined : setTimeout(() => {
+        if (state !== "waiting") return;
+        state = "abandoned";
+        reject(new BridgeError("WORKSPACE_BUSY", `同一工作区有其他修改或命令正在执行，已等待 ${Math.round(maxWaitMs / 1000)} 秒仍未轮到，本次操作未执行；请稍后重试。`));
+      }, maxWaitMs);
+      const turn = previous.then(async () => {
+        clearTimeout(timer);
+        if (state === "abandoned") return;
+        state = "running";
+        try { resolve(await action()); } catch (error) { reject(error); }
+      });
+      this.tails.set(key, turn);
+      void turn.then(() => { if (this.tails.get(key) === turn) this.tails.delete(key); });
+    });
+  }
+  // 多个 key 按数组顺序由外到内依次获取；调用方必须保证顺序固定（先工作区、后任务），避免死锁。
+  runAll<T>(keys: readonly string[], action: () => Promise<T>, maxWaitMs?: number): Promise<T> {
+    return keys.reduceRight<() => Promise<T>>((inner, key) => () => this.run(key, inner, maxWaitMs), action)();
   }
 }

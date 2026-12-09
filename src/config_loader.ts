@@ -137,7 +137,7 @@ export function assertFileAllowed(root: string, filePath: string, config: Bridge
   return physical;
 }
 export function stripSpill(text: string): string {
-  return text.replace(/^.*(?:Full .* result stored at:|\[output truncated; full output:).*$/gmi, "[结果已截断；请缩小 pattern/include 范围或用 read 的 offset 分页，禁止读取本机临时输出文件。]");
+  return text.replace(/^.*(?:Full .* result stored at:|\[output truncated; full output:|some output was dropped from memory; full output:).*$/gmi, "[结果已截断；请缩小 pattern/include 范围或用 read 的 offset 分页，禁止读取本机临时输出文件。]");
 }
 export function sanitizeSearchOutput(text: string, root: string, patterns: readonly string[], projectRoot = PROJECT_ROOT, managed = false): string {
   return stripSpill(text).split(/\r?\n/).filter(line => {

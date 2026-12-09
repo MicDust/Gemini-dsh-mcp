@@ -94,13 +94,13 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 | 工具名 | 默认启用 | 说明 |
 | --- | --- | --- |
 | `workspace_list` | 是 | 返回权限、Git 状态、编辑模式、命令可用性和活跃任务；个别目录异常独立提示 |
-| `dsh_inspect` | 是 | 浏览原目录或指定任务的实际编辑目录，最多 8 项 `glob` / `grep` / `read`；带 `task_id` 登记已读版本 |
-| `dsh_edit` | 是 | 仅可写目录接受最多 8 项 `edit` / `write` / `delete`；删除非空目录须显式 `recursive: true`，嵌套只读目录禁止修改或删除；首次自动分流 Git Worktree / 原地备份并返回 `task_id` |
-| `dsh_review` | 是 | 审阅双模式任务的修改、新建与文件删除；原地模式还展示已删目录及删除补丁，Git 删除正文仅显示状态与统计；敏感内容隐藏，支持路径过滤和 20KB 分页 |
+| `dsh_inspect` | 是 | 浏览原目录或指定任务的实际编辑目录，最多 16 项 `glob` / `grep` / `read`（单批耗时接近 25 秒或输出接近 48KB 提前截断并提示续查起点）；带 `task_id` 登记已读版本 |
+| `dsh_edit` | 是 | 仅可写目录接受最多 16 项 `edit` / `write` / `delete`；删除非空目录须显式 `recursive: true`，嵌套只读目录禁止修改或删除；首次自动分流 Git Worktree / 原地备份并返回 `task_id` |
+| `dsh_review` | 是 | 审阅双模式任务的修改、新建与文件删除；原地模式还展示已删目录及删除补丁，Git 删除正文仅显示状态与统计；敏感内容隐藏，支持路径过滤和 48KB 分页 |
 | `dsh_finish` | 是 | Git 模式将文件删除等改动保留为快照分支或放弃隔离副本；原地模式保留改动或无冲突恢复文件内容与原有空目录，忽略 `commit_message` |
-| `dsh_history` | 是 | 只读列出（`list`）或按 20KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
+| `dsh_history` | 是 | 只读列出（`list`）或按 48KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
 | `dsh_skill` | 是 | 只读列出、搜索、加载 `.agents/skills` 技能正文或附属参考文件；支持 `list` / `load` / `read_file` 与 `page` 分页，不创建 Agent、不执行脚本 |
-| `dsh_pwsh` | 否 | 按目标目录所在档位的 `enable_pwsh` 执行命令（支持传 `task_id` 或免任务传 `workspace`）：可写档支持 Worktree 与非 Git 原地目录（无 `task_id` 的 Git 仓库默认只读沙盒防直改主分支）；只读档开启后以只读沙盒运行 |
+| `dsh_pwsh` | 否 | 按目标目录所在档位的 `enable_pwsh` 执行命令（支持传 `task_id` 或免任务传 `workspace`）：可写档支持 Worktree 与非 Git 原地目录（无 `task_id` 的 Git 仓库默认只读沙盒防直改主分支）；只读档开启后以只读沙盒运行；前台最多等 `timeout_ms`（≤30 秒），超时未完自动转入后台并返回 `job_id` |
 | `dsh_job` | 否 | 查看仍在白名单内任务或无任务命令的后台作业；已移出白名单的活跃句柄仍可 `kill` 止损（任一档位开启 `enable_pwsh` 时暴露） |
 
 ---
@@ -113,7 +113,7 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 
 `dsh_skill(action="list", query="关键词")` 搜索名称、简介与适用场景；`action="load", name="技能名称"` 按需读取正文；`action="read_file", name="技能名称", file_path="references/guide.md"` 只读查看附属文件，三者均支持 `page`。指定白名单内的 `workspace` 时，仅扫描该目录自己的 `.agents/skills`，同名技能覆盖用户级技能，不向父目录查找；工作区技能只作流程参考，不能授予额外权限。
 
-技能库严格只读，不修改技能文件，也不直接执行脚本。有效 frontmatter 需含 `name`、`description`；`disable-model-invocation: true` 的技能不列出且拒绝加载。路径越界、外部软链、敏感文件和二进制读取均被拦截，正文沿用桥接统一脱敏与 20KB 分页。`SKILL.md` 上限 256KB，附属文件上限 1MB，清单递归最多三层、最多展示 60 项。
+技能库严格只读，不修改技能文件，也不直接执行脚本。有效 frontmatter 需含 `name`、`description`；`disable-model-invocation: true` 的技能不列出且拒绝加载。路径越界、外部软链、敏感文件和二进制读取均被拦截，正文沿用桥接统一脱敏与 48KB 分页。`SKILL.md` 上限 256KB，附属文件上限 1MB，清单递归最多三层、最多展示 60 项。
 
 以下为可选配置示例（无需添加也可使用；保存后热加载）：
 
@@ -134,9 +134,9 @@ skills:
 2. **严格受限于 `config.yaml` 白名单通行证**：
    - **现状与注意事项**：桥接器仅能访问 `config.yaml` 中显式列入 `read_write` 或 `read_only` 的目录（保存即热生效，无需重启服务），无法像本地全局 Agent 那样随意跨任意未授权目录读写。
    - **待优化方向**：探索更便捷的工作区授权管理体验（如命令行快捷增删白名单路径与状态巡检脚本）。
-3. **单线串行执行与前台 30 秒超时转后台机制（无多子代理并发裂变）**：
-   - **现状与注意事项**：由云端 Gemini 单主脑串行调用工具推进，不支持像本地高级 Agent 那样自行派生多个独立子代理并行查改不同模块；同时 `dsh_pwsh` 单次前台命令最长等待 `30 秒`，耗时打包、长测试等慢任务需转为后台作业（`run_in_background: true`）再通过 `dsh_job` 轮询输出与状态。
-   - **待优化方向**：优化长耗时命令的自动转后台衔接提示、批处理工具调用效率与多任务协同体验。
+3. **分任务并发调度与前台超时自动转后台（云端单主脑）**：
+   - **现状与注意事项**：纯读取（`workspace_list`、`dsh_skill`、`dsh_history`、免任务 `dsh_inspect`）与后台任务查询（`dsh_job`）完全不排队；同一工作区的修改和命令排队，最多等待 8 秒，超时返回 `WORKSPACE_BUSY` 提示稍后重试；不同任务（及不同工作区）可以并发执行。`dsh_pwsh` 前台最多等待 `timeout_ms`（≤30 秒），超时未结束会自动转入后台继续运行并返回 `job_id`，通过 `dsh_job` 查看或停止。受限之处在于云端 Gemini 本身仍是单个主脑，不会自行派生多个独立子代理。
+   - **待优化方向**：进一步提升多窗口协作时的任务编排提示，以及过期备份与快照分支巡检清理。
 
 ### 设置两档白名单与命令权限（无需重启服务）
 编辑 `config.yaml` 中的 `allowed_workspaces` 并保存，下一次工具请求即自动热加载生效：

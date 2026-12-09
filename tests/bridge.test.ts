@@ -9,7 +9,7 @@ import { zstdCompressSync } from "node:zlib";
 import type { AgentHandle, BridgeConfig, DshAgent, DshContext, DshToolResult, JobSnapshot } from "../src/types.js";
 import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
 import { listSkills, loadSkill, readSkillFile, MAX_SKILL_MD_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_ATTACHMENTS } from "../src/skill_reader.js";
-import { MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
+import { KeyedQueue, MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
 import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/worktree_manager.js";
 import { deletedFileHunk, executeInPlaceDelete, MAX_DELETE_DEPTH, MAX_DELETE_NODES, MAX_REMOVED_DIRS, MAX_TASK_BACKUP_BYTES, prepareInPlaceWrite, reconcilePending, type BackupManifest } from "../src/in_place_backup.js";
 import { prepareDelete } from "../src/safe_delete.js";
@@ -75,6 +75,11 @@ function mockContext() {
       }
       if (options.name === "glob") return { isError: false, value: { paths: ["hello.txt", ".env", ".git/config"] }, content: [{ type: "text", text: "Full glob result stored at: C:/private/spill.txt" }] };
       if (options.name === "grep") return { isError: false, value: { matches: [{ path: "hello.txt", lineNumber: 1, line: "公开内容" }, { path: ".env", lineNumber: 1, line: "不应泄露" }] }, content: [] };
+      if (options.name === "pwsh" && options.arguments.run_in_background) {
+        const id = randomUUID();
+        jobs.set(id, { id, kind: "pwsh", label: String(options.arguments.description || "pwsh"), status: "completed", detail: "exit code: 0", startedAt: Date.now() });
+        return { isError: false, value: { jobId: id }, content: [{ type: "text", text: id }] };
+      }
       return { isError: false, value: { jobId: "测试后台任务" }, content: [{ type: "text", text: "后台任务已创建" }] };
     } },
     jobs: {
@@ -358,7 +363,7 @@ test("技能列表与长正文分页，加载剥离元数据、适配提示及�
   for (const args of [{}, { name: "long" }, { file_path: "guide.md" }]) await skillReply(api, { action: "read_file", ...args }, "ARGUMENT_REQUIRED");
   for (const args of [{ action: "run" }, { action: "load", name: "Bad_Name" }, { action: "list", page: 0 }, { action: "list", extra: true }]) await skillReply(api, args, "ARGUMENT_INVALID");
   // 凭据跨分页边界时，必须在切页前脱敏，不能只依赖 ToolBridge 的出口处理。
-  const crossPageToken = "sk-" + "B".repeat(22000);
+  const crossPageToken = "sk-" + "B".repeat(MAX_OUTPUT_BYTES + 2000);
   fs.writeFileSync(path.join(dir, "boundary.md"), `api_key: ${crossPageToken}\n后续参考`);
   for (const page of [1, 2]) {
     const output = await skillReply(api, { action: "read_file", name: "long", file_path: "boundary.md", page });
@@ -501,7 +506,8 @@ test("只读 Agent 及时释放，双向过滤与命令开关实时生效", asyn
   assert.ok(!(await api.bridge.call("dsh_job", { action: "list" })).isError);
   api.update(config); assert.equal(api.bridge.toolNames().length, 7);
   assert.equal((await api.bridge.call("dsh_job", { action: "list" })).isError, true);
-  assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, ops: Array.from({ length: 9 }, () => ({ kind: "glob", pattern: "*" })) })).isError, true);
+  assert.ok(!(await api.bridge.call("dsh_inspect", { workspace: root, ops: Array.from({ length: 16 }, () => ({ kind: "glob", pattern: "*" })) })).isError);
+  assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, ops: Array.from({ length: 17 }, () => ({ kind: "glob", pattern: "*" })) })).isError, true);
   assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, sandbox_permissions: "require_escalated", ops: [{ kind: "read", file_path: "hello.txt" }] })).isError, true);
 });
 test("真实 Git 隔离、篡改 .git 防逃逸、新文件审阅与快照提交闭环", async t => {
@@ -931,7 +937,7 @@ test("两档内嵌 enable_pwsh 解析、免任务执行、Git 主库只读沙盒
   const startedIds: string[] = [];
   for (let i = 0; i < 16; i++) {
     const bg = await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "Start-Sleep 5", description: `后台-${i}`, run_in_background: true });
-    assert.ok(!bg.isError, textOf(bg)); startedIds.push(textOf(bg).split("\n", 1)[0]);
+    assert.ok(!bg.isError, textOf(bg)); startedIds.push(/job_id: (\S+)/.exec(textOf(bg))![1]);
   }
   assert.match(textOf(await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "Start-Sleep 5", description: "超限", run_in_background: true })), /TASK_LIMIT/);
   const listJson = JSON.parse(textOf(await api.bridge.call("dsh_job", { action: "list" }))) as Array<{ id: string; workspace?: string }>;
@@ -1339,4 +1345,146 @@ test("动态客户端密钥仅存哈希，授权码与访问令牌到期后拒�
   now += 720 * 3600 * 1000 + 1;
   assert.equal(core.authorizeBearer("Bearer " + String(token.access_token)), false);
   assert.equal((await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: ["https://google.example.invalid/redirect"] } })).status, 400);
+});
+test("KeyedQueue 同键串行、异键并行、超时放弃及多键顺序获取", async () => {
+  const queue = new KeyedQueue();
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return { promise, resolve };
+  };
+  const order: string[] = [];
+  const d1 = deferred();
+  const first = queue.run("same", async () => { order.push("start-1"); await d1.promise; order.push("end-1"); });
+  const second = queue.run("same", async () => { order.push("start-2"); order.push("end-2"); });
+  const other = queue.run("other", async () => { order.push("other"); return "ok"; });
+  assert.equal(await other, "ok");
+  assert.deepEqual(order, ["start-1", "other"]);
+  d1.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ["start-1", "other", "end-1", "start-2", "end-2"]);
+
+  const busy = deferred();
+  let abandonedExecuted = false;
+  const holder = queue.run("busy", async () => { await busy.promise; });
+  await assert.rejects(
+    queue.run("busy", async () => { abandonedExecuted = true; }, 15),
+    (error: unknown) => Boolean(error && typeof error === "object" && "code" in error && error.code === "WORKSPACE_BUSY")
+  );
+  busy.resolve();
+  await holder;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(abandonedExecuted, false);
+
+  const outer = deferred();
+  const holdOuter = queue.run("ws:a", async () => { await outer.promise; });
+  let innerBeforeOuter = false;
+  const both = queue.runAll(["ws:a", "task:1"], async () => "done");
+  await queue.run("task:1", async () => { innerBeforeOuter = true; });
+  assert.equal(innerBeforeOuter, true);
+  outer.resolve();
+  assert.equal(await both, "done");
+  await holdOuter;
+});
+test("dsh_pwsh 前台窗口内结束：输出正文与非零退出码标记及句柄释放", async t => {
+  const base = configFor(temporary(t)), config: BridgeConfig = { ...base, pwsh_access: { read_write: false, read_only: true }, security: { ...base.security, enable_pwsh: true } };
+  const roDir = path.join(path.dirname(config.allowed_workspaces[0]), "ro");
+  fs.mkdirSync(roDir);
+  const roConfig: BridgeConfig = { ...config, allowed_workspaces: [roDir], writable_workspaces: [], readonly_workspaces: [roDir] };
+  const api = services(roConfig);
+  const jobStore = new Map<string, { snapshot: JobSnapshot; text: string }>();
+  let nextExit = 0;
+  api.mock.ctx.tools.execute = async opts => {
+    const id = randomUUID();
+    jobStore.set(id, {
+      snapshot: { id, kind: "pwsh", label: String(opts.arguments.description), status: "completed", detail: `exit code: ${nextExit}`, startedAt: Date.now() },
+      text: `结果-${nextExit}`
+    });
+    return { isError: false, value: { jobId: id }, content: [{ type: "text", text: id }] };
+  };
+  api.mock.ctx.jobs.get = id => jobStore.get(id)!.snapshot;
+  api.mock.ctx.jobs.wait = async id => jobStore.get(id)!.snapshot;
+  api.mock.ctx.jobs.read = id => jobStore.get(id)!;
+
+  const ok = await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "Write-Output ok", description: "正常结束" });
+  assert.ok(!ok.isError, textOf(ok));
+  assert.equal(textOf(ok), "结果-0");
+  assert.doesNotMatch(textOf(ok), /退出码/);
+  assert.equal(api.mock.counters().created, 1); assert.equal(api.mock.counters().disposed, 1);
+
+  nextExit = 2;
+  const nonZero = await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "exit 2", description: "非零退出" });
+  assert.ok(!nonZero.isError, textOf(nonZero));
+  assert.match(textOf(nonZero), /结果-2/);
+  assert.match(textOf(nonZero), /\[退出码：2\]/);
+  assert.equal(api.mock.counters().created, 2); assert.equal(api.mock.counters().disposed, 2);
+});
+test("dsh_pwsh 前台超时自动转后台：返回 job_id、保留句柄且 dsh_job 可见", async t => {
+  const base = configFor(temporary(t)), config: BridgeConfig = { ...base, security: { ...base.security, enable_pwsh: true } };
+  const root = config.allowed_workspaces[0], api = services(config);
+  const agentJobs = new WeakMap<DshAgent, JobSnapshot[]>(), allJobs = new Map<string, JobSnapshot>();
+  api.mock.ctx.tools.execute = async opts => {
+    const job: JobSnapshot = { id: randomUUID(), kind: "pwsh", label: String(opts.arguments.description), status: "running", startedAt: Date.now() };
+    allJobs.set(job.id, job); agentJobs.set(opts.agent, [job]);
+    return { isError: false, value: { jobId: job.id }, content: [{ type: "text", text: job.id }] };
+  };
+  api.mock.ctx.jobs.list = caller => caller ? (agentJobs.get(caller) ?? []) : [...allJobs.values()];
+  api.mock.ctx.jobs.get = id => allJobs.get(id)!;
+  api.mock.ctx.jobs.wait = async id => allJobs.get(id)!;
+  api.mock.ctx.jobs.read = id => ({ text: "部分输出", snapshot: allJobs.get(id)! });
+
+  const reply = await api.bridge.call("dsh_pwsh", { workspace: root, command: "Start-Sleep 60", description: "慢命令", timeout_ms: 1000 });
+  assert.ok(!reply.isError, textOf(reply));
+  const text = textOf(reply);
+  const jobId = /job_id: (\S+)/.exec(text)?.[1];
+  assert.ok(jobId);
+  assert.match(text, /已自动转入后台继续运行/);
+  assert.match(text, /部分输出/);
+  assert.equal(api.mock.counters().created, 1);
+  assert.equal(api.mock.counters().disposed, 0);
+
+  const list = JSON.parse(textOf(await api.bridge.call("dsh_job", { action: "list" }))) as Array<{ id: string }>;
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, jobId);
+  await api.bridge.dispose();
+  assert.equal(api.mock.counters().disposed, 1);
+});
+test("dsh_pwsh 等待期间同工作区免任务 dsh_inspect 不阻塞且先行返回", async t => {
+  const base = configFor(temporary(t)), config: BridgeConfig = { ...base, security: { ...base.security, enable_pwsh: true } };
+  const root = config.allowed_workspaces[0], api = services(config);
+  fs.writeFileSync(path.join(root, "hello.txt"), "并行可读内容\n");
+  let resolveWait!: () => void, notifyWaitStarted!: () => void;
+  const waitDone = new Promise<void>(r => { resolveWait = r; });
+  const waitStarted = new Promise<void>(r => { notifyWaitStarted = r; });
+  const origExec = api.mock.ctx.tools.execute;
+  const jobStore = new Map<string, JobSnapshot>();
+  api.mock.ctx.tools.execute = async opts => {
+    if (opts.name === "pwsh" && opts.arguments.run_in_background) {
+      const job: JobSnapshot = { id: randomUUID(), kind: "pwsh", label: String(opts.arguments.description), status: "running", startedAt: Date.now() };
+      jobStore.set(job.id, job);
+      return { isError: false, value: { jobId: job.id }, content: [{ type: "text", text: job.id }] };
+    }
+    return origExec(opts);
+  };
+  api.mock.ctx.jobs.get = id => jobStore.get(id)!;
+  api.mock.ctx.jobs.wait = async id => {
+    notifyWaitStarted();
+    await waitDone;
+    const job = jobStore.get(id)!;
+    job.status = "completed";
+    job.detail = "exit code: 0";
+    return job;
+  };
+  api.mock.ctx.jobs.read = id => ({ text: "命令结束", snapshot: jobStore.get(id)! });
+
+  const pwshPromise = api.bridge.call("dsh_pwsh", { workspace: root, command: "Start-Sleep 5", description: "阻塞等待中的命令" });
+  await waitStarted;
+  const inspectReply = await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "hello.txt" }] });
+  assert.ok(!inspectReply.isError, textOf(inspectReply));
+  assert.match(textOf(inspectReply), /并行可读内容/);
+  resolveWait();
+  const pwshReply = await pwshPromise;
+  assert.ok(!pwshReply.isError, textOf(pwshReply));
+  assert.equal(textOf(pwshReply), "命令结束");
+  await api.bridge.dispose();
 });
