@@ -4,15 +4,24 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const REQUIRED_BLOCKS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pfx", "**/.credentials.yaml", "**/*secret*", "**/.git/**"];
+const workspaceGroupSchema = z.union([
+  z.array(z.string().min(1)),
+  z.object({ enable_pwsh: z.boolean().default(false), paths: z.array(z.string().min(1)).nullish() }).strict()
+]).nullish();
 const schema = z.object({
+  skills: z.object({
+    enabled: z.boolean().default(true),
+    user_dir: z.string().min(1).optional(),
+    workspace_skills: z.boolean().default(true)
+  }).strict().nullish(),
   server: z.object({ host: z.enum(["127.0.0.1", "::1"]), port: z.number().int().min(1).max(65535), public_base_url: z.string() }),
-  allowed_workspaces: z.union([z.array(z.string().min(1)), z.object({ read_write: z.array(z.string().min(1)).nullish(), read_only: z.array(z.string().min(1)).nullish() }).strict()]),
-  security: z.object({ blocked_file_patterns: z.array(z.string()), history_scope: z.enum(["allowed_only", "all"]), enable_pwsh: z.boolean() }),
+  allowed_workspaces: z.union([z.array(z.string().min(1)), z.object({ read_write: workspaceGroupSchema, read_only: workspaceGroupSchema }).strict()]),
+  security: z.object({ blocked_file_patterns: z.array(z.string()), history_scope: z.enum(["allowed_only", "all"]), enable_pwsh: z.boolean().optional() }),
   isolation: z.object({ worktree_root: z.string().min(1), branch_prefix: z.string().regex(/^task\/[A-Za-z0-9_-]+$/) }),
   oauth: z.object({ allow_dynamic_registration: z.boolean(), access_token_ttl_hours: z.number().positive().max(8760), allowed_redirect_uris: z.array(z.string().url()) })
 }).strict();
@@ -34,6 +43,14 @@ export function expandPath(value: string, env: NodeJS.ProcessEnv = process.env):
     return item;
   });
   return path.resolve(expanded);
+}
+export function skillSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = process.env): SkillSettings {
+  if (config.skills) return config.skills;
+  return Object.freeze({
+    enabled: true,
+    user_dir: expandPath("~/.agents/skills", env),
+    workspace_skills: true
+  });
 }
 export function normalizedPath(value: string): string {
   let result = value.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
@@ -162,6 +179,19 @@ export function requireWritable(config: BridgeConfig, requestedOrPhysical: strin
   if (workspaceAccess(config, physical) !== "read-write") throw new BridgeError("WORKSPACE_READ_ONLY", "该目录在 config.yaml 中为只读不改；需要修改请移到 allowed_workspaces.read_write。");
   return physical;
 }
+export function pwshAccess(config: BridgeConfig): PwshAccess {
+  return config.pwsh_access ?? { read_write: config.security.enable_pwsh, read_only: false };
+}
+export function workspacePwshEnabled(config: BridgeConfig, requestedOrPhysical: string): boolean {
+  try {
+    const physical = realPathAllowMissing(expandPath(requestedOrPhysical));
+    if (isForbiddenWorkspacePath(physical, config.projectRoot)) return false;
+    const access = workspaceAccess(config, physical);
+    if (!access) return false;
+    const flags = pwshAccess(config);
+    return access === "read-write" ? flags.read_write : flags.read_only;
+  } catch { return false; }
+}
 export function assertStoreRoot(config: Pick<BridgeConfig, "projectRoot" | "allowed_workspaces"> & { isolation: { readonly worktree_root: string } }, storeRoot = config.isolation.worktree_root): string {
   try {
     const physical = realPathAllowMissing(expandPath(storeRoot));
@@ -197,7 +227,15 @@ export class ConfigLoader {
       for (const key of ["ADMIN_APPROVAL_SECRET", "OAUTH_CLIENT_SECRET", "STATIC_BEARER_TOKEN"]) if (!/^[a-fA-F0-9]{64}$/.test(env[key] ?? "")) throw new BridgeError("SECRET_INVALID", `请运行 init_env.ps1 初始化 ${key}，必须为 32 字节随机十六进制值。`);
       if (!env.OAUTH_CLIENT_ID) throw new BridgeError("CLIENT_INVALID", "缺少 OAUTH_CLIENT_ID，请初始化环境。");
       const legacy = Array.isArray(raw.allowed_workspaces);
-      const groups = Array.isArray(raw.allowed_workspaces) ? { read_only: raw.allowed_workspaces, read_write: [] } : raw.allowed_workspaces;
+      const parseTier = (tier: z.infer<typeof workspaceGroupSchema>, fallbackPwsh: boolean): { paths: readonly string[]; enablePwsh: boolean; explicitObject: boolean } => {
+        if (!tier) return { paths: [], enablePwsh: fallbackPwsh, explicitObject: false };
+        if (Array.isArray(tier)) return { paths: tier, enablePwsh: fallbackPwsh, explicitObject: false };
+        return { paths: tier.paths ?? [], enablePwsh: tier.enable_pwsh, explicitObject: true };
+      };
+      const legacyPwsh = raw.security.enable_pwsh ?? false;
+      const roGroup = Array.isArray(raw.allowed_workspaces) ? { paths: raw.allowed_workspaces, enablePwsh: false, explicitObject: false } : parseTier(raw.allowed_workspaces.read_only, false);
+      const rwGroup = Array.isArray(raw.allowed_workspaces) ? { paths: [] as string[], enablePwsh: false, explicitObject: false } : parseTier(raw.allowed_workspaces.read_write, legacyPwsh);
+      const redundantGlobalPwsh = (roGroup.explicitObject || rwGroup.explicitObject) && raw.security.enable_pwsh !== undefined;
       const normalizeRoots = (items: readonly string[]): string[] => [...new Map(items.map(item => {
         const expanded = expandPath(item);
         if (isForbiddenWorkspacePath(expanded, this.root)) throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
@@ -205,9 +243,9 @@ export class ConfigLoader {
         const physical = fs.realpathSync.native(expanded);
         return [normalizedPath(physical), physical] as const;
       })).values()];
-      const readonlyRoots = normalizeRoots(groups.read_only ?? []);
+      const readonlyRoots = normalizeRoots(roGroup.paths);
       const readonlyKeys = new Set(readonlyRoots.map(normalizedPath));
-      const requestedWritable = normalizeRoots(groups.read_write ?? []);
+      const requestedWritable = normalizeRoots(rwGroup.paths);
       const overlap = requestedWritable.some(root => readonlyKeys.has(normalizedPath(root)));
       const writableRoots = requestedWritable.filter(root => !readonlyKeys.has(normalizedPath(root)));
       const roots = [...new Map([...readonlyRoots, ...writableRoots].map(root => [normalizedPath(root), root])).values()];
@@ -216,13 +254,19 @@ export class ConfigLoader {
         const url = new URL(uri);
         if (url.protocol !== "https:" || url.hash || url.username || url.password || uri.includes("*")) throw new BridgeError("REDIRECT_INVALID", "回调地址必须是无通配符、无片段、无凭据的精确 HTTPS 地址。");
       }
+      const tierPwsh: PwshAccess = Object.freeze({ read_write: rwGroup.enablePwsh, read_only: roGroup.enablePwsh });
+      const enabled = raw.skills?.enabled ?? true, workspace_skills = raw.skills?.workspace_skills ?? true;
+      const userDir = expandPath(raw.skills?.user_dir ?? "~/.agents/skills");
+      if (enabled && isForbiddenWorkspacePath(userDir, this.root)) throw new BridgeError("SKILLS_DIR_FORBIDDEN", "技能目录不允许指向硬性禁入目录（仅允许 ~/.agents/skills 等安全目录）。");
       const snapshot: BridgeConfig = {
         projectRoot: this.root, configPath: yamlPath,
         server: Object.freeze({ host, port, public_base_url: base.replace(/\/$/, "") }),
         allowed_workspaces: Object.freeze(roots),
         writable_workspaces: Object.freeze(writableRoots),
         readonly_workspaces: Object.freeze(readonlyRoots),
-        security: Object.freeze({ ...raw.security, blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]) }),
+        pwsh_access: tierPwsh,
+        skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
+        security: Object.freeze({ blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]), history_scope: raw.security.history_scope, enable_pwsh: Boolean(tierPwsh.read_write || tierPwsh.read_only) }),
         isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot }),
         oauth: Object.freeze({ ...raw.oauth, allowed_redirect_uris: Object.freeze(raw.oauth.allowed_redirect_uris) }),
         env: Object.freeze({ authMode: mode, adminSecret: env.ADMIN_APPROVAL_SECRET, clientId: env.OAUTH_CLIENT_ID, clientSecret: env.OAUTH_CLIENT_SECRET, staticToken: env.STATIC_BEARER_TOKEN, dshHome: expandPath(env.SESSIONS_HOME || process.env.DSH_HOME || path.join(process.env.USERPROFILE ?? os.homedir(), ".dsh")) })
@@ -231,6 +275,7 @@ export class ConfigLoader {
       this.loadError = undefined; this.failedSignature = undefined;
       if (legacy) this.warn("allowed_workspaces 旧数组格式已按只读加载；请迁移到 read_write / read_only 两档配置。");
       if (overlap) this.warn("同一物理工作区同时出现在两档配置中，已按只读优先移出 read_write。");
+      if (redundantGlobalPwsh) this.warn("已按 allowed_workspaces 各档 enable_pwsh 生效；建议移除旧的 security.enable_pwsh。");
       return this.snapshot;
     } catch (error) {
       this.loadError = redact(error instanceof BridgeError ? error.message : "文件不可读或配置格式不合法");

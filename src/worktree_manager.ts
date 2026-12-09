@@ -2,10 +2,15 @@
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { AgentHandle, BridgeConfig, DshContext } from "./types.js";
+import type { AgentHandle, BridgeConfig, DshContext, SandboxMode } from "./types.js";
 import { assertFileAllowed, assertStoreRoot, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, paginate, SerialQueue } from "./common.js";
 import { assertBackupBinding, finishInPlaceTask, initBackupStore, reconcilePending, reviewInPlaceTask } from "./in_place_backup.js";
+import { deletePlannedNodes, prepareDelete, type DeleteResult } from "./safe_delete.js";
+
+export function executeWorktreeDelete(task: WorktreeTask, config: BridgeConfig, filePath: string, recursive: boolean): DeleteResult {
+  return deletePlannedNodes(prepareDelete(task, config, filePath, recursive));
+}
 
 export interface TaskBase {
   id: string;
@@ -32,6 +37,13 @@ export interface InPlaceTask extends TaskBase {
 }
 export type TaskRecord = WorktreeTask | InPlaceTask;
 export type ActiveTask = TaskRecord & { handle?: AgentHandle };
+export interface CommandAgentEntry {
+  id: string;
+  workspace: string;
+  mode: SandboxMode;
+  createdAt: number;
+  handle: AgentHandle;
+}
 const gitBinary = process.platform === "win32" ? "git.exe" : "git";
 const safeOptions = ["-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "diff.external="];
 export function gitExecRaw(args: readonly string[], cwd?: string): Promise<{ exitCode: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
@@ -105,11 +117,41 @@ export function newFileHunk(relPath: string, physicalFile: string, symbolic = fa
 }
 export class WorktreeManager {
   private readonly tasks = new Map<string, ActiveTask>();
+  private readonly commandAgents = new Map<string, CommandAgentEntry>();
   private readonly queue = new SerialQueue();
   constructor(private readonly ctx: DshContext, private readonly indexPath: string) {}
   list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, ...record }) => ({ ...record })); }
   activeHandles(): Array<{ task: TaskRecord; handle: AgentHandle }> {
     return [...this.tasks.values()].flatMap(task => task.state === "active" && task.handle ? [{ task, handle: task.handle }] : []);
+  }
+  activeJobSources(): Array<{ taskId?: string; workspace: string; handle: AgentHandle }> {
+    return [
+      ...this.activeHandles().map(({ task, handle }) => ({ taskId: task.id, workspace: task.workspace, handle })),
+      ...[...this.commandAgents.values()].map(entry => ({ workspace: entry.workspace, handle: entry.handle }))
+    ];
+  }
+  async createCommandAgent(cwd: string, workspace: string, mode: SandboxMode, reserveBackgroundSlot = false): Promise<CommandAgentEntry> {
+    if (reserveBackgroundSlot && this.commandAgents.size >= 16) {
+      for (const [key, entry] of this.commandAgents) {
+        const busy = this.ctx.jobs.list(entry.handle.agent).some(job => job.status === "running" || job.status === "stopping");
+        if (!busy) {
+          this.commandAgents.delete(key);
+          await entry.handle.dispose();
+          if (this.commandAgents.size < 16) break;
+        }
+      }
+      if (this.commandAgents.size >= 16) throw new BridgeError("TASK_LIMIT", "无任务后台命令会话已达到 16 个上限，请先通过 dsh_job 结束已有后台命令。");
+    }
+    const id = randomUUID();
+    const handle = await this.ctx.agents.create({
+      sessionId: `gemini-bridge-cmd-${id}`,
+      meta: { cwd },
+      setup: (_agentCtx, agent) => { agent.session.append("sandbox/mode", { mode }); }
+    });
+    return { id, workspace, mode, createdAt: Date.now(), handle };
+  }
+  retainCommandAgent(entry: CommandAgentEntry): void {
+    this.commandAgents.set(entry.id, entry);
   }
   private persist(): void { atomicJson(this.indexPath, this.list()); }
   async recover(config: BridgeConfig): Promise<void> {
@@ -235,7 +277,7 @@ export class WorktreeManager {
     const relative = filePath ? path.relative(task.worktreeDir, assertFileAllowed(task.worktreeDir, filePath, config)).replace(/\\/g, "/") : undefined;
     const compareKey = (item: string) => process.platform === "win32" ? item.toLowerCase() : item;
     const selected = changes.filter(item => !relative || compareKey(item.file) === compareKey(relative));
-    const tracked = await runSafeHostGit(task, ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", ...(relative ? [relative] : [])]);
+    const tracked = await runSafeHostGit(task, ["diff", "--no-ext-diff", "--no-textconv", "--diff-filter=d", "HEAD", "--", ...(relative ? [relative] : [])]);
     const stat = await runSafeHostGit(task, ["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD", "--", ...(relative ? [relative] : [])]);
     let untracked = "";
     for (const entry of selected.filter(item => item.status === "??")) {
@@ -243,7 +285,7 @@ export class WorktreeManager {
       const logical = path.resolve(task.worktreeDir, entry.file), symbolic = fs.lstatSync(logical).isSymbolicLink();
       untracked += newFileHunk(entry.file, symbolic ? logical : physical, symbolic);
     }
-    const summary = `任务 ${task.id}；变更 ${selected.length} 个路径，其中新增 ${selected.filter(item => item.status === "??").length} 个。\n${selected.map(item => `${item.status} ${item.file}`).join("\n")}\n${stat}`;
+    const summary = `任务 ${task.id}；变更 ${selected.length} 个路径，其中新增 ${selected.filter(item => item.status === "??").length} 个、删除 ${selected.filter(item => item.status.includes("D")).length} 个（删除正文仅展示状态与统计）。\n${selected.map(item => `${item.status} ${item.file}`).join("\n")}\n${stat}`;
     return paginate(summary + tracked + untracked, page, `继续调用 dsh_review(task_id="${taskId}", page=${page + 1})`);
   }
   private async disposeHandle(task: ActiveTask): Promise<void> {
@@ -299,6 +341,8 @@ export class WorktreeManager {
   async dispose(): Promise<void> {
     const failures: unknown[] = [];
     for (const task of this.tasks.values()) { try { await this.disposeHandle(task); } catch (error) { failures.push(error); } }
+    for (const entry of this.commandAgents.values()) { try { await entry.handle.dispose(); } catch (error) { failures.push(error); } }
+    this.commandAgents.clear();
     if (failures.length) throw new AggregateError(failures, "部分任务 Agent 释放失败。");
   }
 }

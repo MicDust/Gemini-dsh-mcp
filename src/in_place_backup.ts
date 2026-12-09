@@ -7,6 +7,8 @@ import type { InPlaceTask } from "./worktree_manager.js";
 import { gitExecRaw, newFileHunk, probeGit } from "./worktree_manager.js";
 import { assertFileAllowed, assertStoreRoot, isForbiddenWorkspacePath, isWithin, normalizedPath, PROJECT_ROOT, realPathAllowMissing, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, paginate } from "./common.js";
+import { assertDeletePath, deletePlannedNodes, MAX_REMOVED_DIRS, MAX_TASK_BACKUP_BYTES, prepareDelete, type DeleteResult } from "./safe_delete.js";
+export { MAX_DELETE_NODES, MAX_DELETE_DEPTH, MAX_TASK_BACKUP_BYTES, MAX_REMOVED_DIRS } from "./safe_delete.js";
 
 export interface BackupEntry {
   path: string;
@@ -14,6 +16,7 @@ export interface BackupEntry {
   createdDirs: string[];
   current: string | null;
   pending: boolean;
+  pendingDelete?: boolean;
   tainted: boolean;
 }
 export interface BackupManifest {
@@ -22,12 +25,14 @@ export interface BackupManifest {
   workspace: string;
   nextBlobSeq: number;
   entries: BackupEntry[];
+  removedDirs?: string[];
 }
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const relativeSchema = z.string().min(1).refine(value => !path.isAbsolute(value) && !value.includes("\\") && value.split("/").every(part => part !== "" && part !== "." && part !== ".." && !part.includes(":")), "备份路径必须为安全相对路径");
 const manifestSchema = z.object({
   version: z.literal(1), taskId: z.string().uuid(), workspace: z.string().min(1), nextBlobSeq: z.number().int().safe().positive(),
-  entries: z.array(z.object({ path: relativeSchema, original: z.object({ sha256: hashSchema, size: z.number().int().nonnegative().max(32 * 1024 * 1024), blob: z.string().regex(/^blobs\/[0-9]{4,}\.bin$/) }).strict().nullable(), createdDirs: z.array(relativeSchema), current: hashSchema.nullable(), pending: z.boolean(), tainted: z.boolean() }).strict())
+  entries: z.array(z.object({ path: relativeSchema, original: z.object({ sha256: hashSchema, size: z.number().int().nonnegative().max(32 * 1024 * 1024), blob: z.string().regex(/^blobs\/[0-9]{4,}\.bin$/) }).strict().nullable(), createdDirs: z.array(relativeSchema), current: hashSchema.nullable(), pending: z.boolean(), pendingDelete: z.boolean().optional(), tainted: z.boolean() }).strict()),
+  removedDirs: z.array(relativeSchema).max(MAX_REMOVED_DIRS).optional()
 }).strict();
 const key = (value: string): string => process.platform === "win32" ? value.toLowerCase() : value;
 const relative = (root: string, file: string): string => path.relative(root, file).replace(/\\/g, "/");
@@ -101,6 +106,7 @@ function readManifest(task: InPlaceTask): BackupManifest {
     const manifest = manifestSchema.parse(JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")));
     const paths = new Set(manifest.entries.map(entry => key(entry.path)));
     const blobs = manifest.entries.flatMap(entry => entry.original ? [entry.original.blob] : []);
+    if (manifest.removedDirs && (new Set(manifest.removedDirs.map(key)).size !== manifest.removedDirs.length || manifest.removedDirs.some(dir => !isWithin(task.workspace, path.resolve(task.workspace, dir)) || normalizedPath(path.resolve(task.workspace, dir)) === normalizedPath(task.workspace)))) throw new Error("原目录记录不一致");
     if (manifest.taskId !== task.id || normalizedPath(manifest.workspace) !== normalizedPath(task.workspace) || paths.size !== manifest.entries.length || new Set(blobs).size !== blobs.length || blobs.some(blob => Number(path.basename(blob, ".bin")) >= manifest.nextBlobSeq) || manifest.entries.some(entry => entry.createdDirs.some(dir => !isWithin(path.resolve(task.workspace, dir), path.dirname(path.resolve(task.workspace, entry.path)))))) throw new Error("备份绑定不一致");
     return manifest;
   } catch (error) {
@@ -138,18 +144,22 @@ export async function prepareInPlaceWrite(task: InPlaceTask, config: BridgeConfi
   assertBackupBinding(task, config);
   const manifest = readManifest(task);
   const file = assertSafeInPlaceTarget(task.workspace, filePath, config, { allowMissing: true, checkWritable: true });
+  const rel = relative(task.workspace, file);
+  const activeRemovedDirs = (manifest.removedDirs ?? []).filter(dir => !lstat(path.resolve(task.workspace, dir)));
+  const deletedOrigFiles = manifest.entries.filter(entry => entry.original !== null && entry.current === null);
+  if (activeRemovedDirs.some(dir => key(dir) === key(rel) || key(dir).startsWith(key(rel) + "/")) || deletedOrigFiles.some(entry => key(rel).startsWith(key(entry.path) + "/") || key(entry.path).startsWith(key(rel) + "/"))) throw new BridgeError("PATH_TYPE_SWAP", "目标路径与本任务已删除的文件或目录发生文件/目录类型互换，请先收尾当前任务。");
   let nearest = path.dirname(file);
   while (!fs.existsSync(nearest) && normalizedPath(nearest) !== normalizedPath(task.workspace)) nearest = path.dirname(nearest);
   const git = await probeGit(nearest);
   if (["root", "inside", "unknown"].includes(git.kind)) throw new BridgeError("GIT_ROOT_REQUIRED", "目标文件位于已提交的 Git 仓库或状态异常的 Git 目录内，禁止绕过 Git 隔离原地修改。");
   // Git 探测会让出执行权，读取备份前重新检查路径，避免使用过期的链接检查结果。
   assertSafeInPlaceTarget(task.workspace, filePath, config, { allowMissing: true, checkWritable: true });
-  const rel = relative(task.workspace, file);
   let entry = manifest.entries.find(item => key(item.path) === key(rel));
   const first = !entry;
   if (!entry) {
     const stat = lstat(file), createdDirs = missingParents(task.workspace, file);
     if (stat && stat.size > 32 * 1024 * 1024) throw new BridgeError("BACKUP_TOO_LARGE", "原文件超过 32 MiB 备份上限，已拒绝原地修改。");
+    if (manifest.entries.reduce((sum, item) => sum + (item.original?.size ?? 0), 0) + (stat?.size ?? 0) > MAX_TASK_BACKUP_BYTES) throw new BridgeError("BACKUP_TOO_LARGE", "本任务原始备份总量超过 64 MiB，已拒绝原地修改。");
     let original: BackupEntry["original"] = null;
     if (stat) {
       const bytes = fs.readFileSync(file), blob = `blobs/${String(manifest.nextBlobSeq++).padStart(4, "0")}.bin`;
@@ -184,33 +194,141 @@ export async function prepareInPlaceWrite(task: InPlaceTask, config: BridgeConfi
     saveManifest(task, manifest); settled = true;
   } };
 }
+export async function executeInPlaceDelete(task: InPlaceTask, config: BridgeConfig, filePath: string, recursive: boolean, checkJobs: () => void = () => {}): Promise<DeleteResult> {
+  const logical = path.resolve(task.workspace, filePath);
+  if (normalizedPath(logical) === normalizedPath(task.workspace)) throw new BridgeError("DELETE_ROOT_FORBIDDEN", "禁止删除工作区或任务根目录本身。");
+  assertDeletePath(task.workspace, logical, fs.lstatSync(task.workspace));
+  let nearest = path.dirname(logical);
+  while (!lstat(nearest) && normalizedPath(nearest) !== normalizedPath(task.workspace)) nearest = path.dirname(nearest);
+  const git = await probeGit(nearest);
+  if (["root", "inside", "unknown"].includes(git.kind)) throw new BridgeError("GIT_ROOT_REQUIRED", "目标位于已提交的 Git 仓库或状态异常的 Git 目录内，禁止绕过 Git 隔离原地删除。");
+  // 从最后一次 Git 探测返回后不再让出执行权，确保预检、备份、删除及对账顺序连续。
+  checkJobs();
+  assertBackupBinding(task, config);
+  const plan = prepareDelete(task, config, filePath, recursive), manifest = readManifest(task);
+  const involved: BackupEntry[] = [], added: BackupEntry[] = [];
+  let totalBytes = manifest.entries.reduce((sum, entry) => sum + (entry.original?.size ?? 0), 0);
+  for (const node of plan.files) {
+    if (node.stat.nlink !== 1) throw new BridgeError("HARDLINK_NOT_ALLOWED", "目标文件存在多个硬链接，为避免意外破坏关联文件，已拒绝原地删除。");
+    const entry = manifest.entries.find(item => key(item.path) === key(node.rel));
+    if (entry) {
+      if (entry.tainted || diskHash(node.file) !== entry.current) throw new BridgeError("EXTERNAL_CHANGE", `文件存在未备份的外部改动（${node.rel}），已拒绝删除；请先审阅确认或收尾当前任务。`);
+      involved.push(entry);
+    } else {
+      if (node.stat.size > 32 * 1024 * 1024 || (totalBytes += node.stat.size) > MAX_TASK_BACKUP_BYTES) throw new BridgeError("BACKUP_TOO_LARGE", "原文件超过 32 MiB 或本任务原始备份总量超过 64 MiB，已拒绝删除。");
+    }
+  }
+  const allCreated = new Set(manifest.entries.flatMap(entry => entry.createdDirs.map(key)));
+  const existingRemoved = new Set((manifest.removedDirs ?? []).map(key));
+  const nextRemovedDirs = [...(manifest.removedDirs ?? [])];
+  for (const node of plan.dirs) {
+    if (!existingRemoved.has(key(node.rel)) && !allCreated.has(key(node.rel))) { nextRemovedDirs.push(node.rel); existingRemoved.add(key(node.rel)); }
+  }
+  if (nextRemovedDirs.length > MAX_REMOVED_DIRS) throw new BridgeError("DELETE_TOO_MANY_ITEMS", `本任务最多记录 ${MAX_REMOVED_DIRS} 个原有目录。`);
+  const newlyRemoved = nextRemovedDirs.filter(dir => !(manifest.removedDirs ?? []).some(old => key(old) === key(dir)));
+  const newBlobs: string[] = [];
+  try {
+    for (const node of plan.files.filter(node => !involved.some(entry => key(entry.path) === key(node.rel)))) {
+      assertDeletePath(plan.root, node.file, plan.rootStat);
+      const stat = fs.lstatSync(node.file);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== node.stat.ino || stat.size !== node.stat.size) throw new BridgeError("EXTERNAL_CHANGE", "备份前目标文件发生外部变化，已拒绝删除。");
+      const bytes = fs.readFileSync(node.file), blob = `blobs/${String(manifest.nextBlobSeq++).padStart(4, "0")}.bin`;
+      if (bytes.length !== node.stat.size) throw new BridgeError("EXTERNAL_CHANGE", "备份期间目标文件大小发生变化，已拒绝删除。");
+      const blobFile = storeFile(task, blob);
+      atomicBytes(blobFile, bytes); newBlobs.push(blobFile);
+      const entry: BackupEntry = { path: node.rel, original: { sha256: sha256(bytes), size: bytes.length, blob }, createdDirs: [], current: sha256(bytes), pending: false, tainted: false };
+      added.push(entry);
+    }
+  } catch (error) {
+    for (const blob of newBlobs) fs.unlinkSync(blob);
+    throw error;
+  }
+  manifest.entries.push(...added); involved.push(...added);
+  for (const entry of involved) { entry.pending = true; entry.pendingDelete = true; }
+  manifest.removedDirs = nextRemovedDirs;
+  try { saveManifest(task, manifest); }
+  catch (error) { for (const blob of newBlobs) fs.unlinkSync(blob); throw error; }
+  try { return deletePlannedNodes(plan); }
+  finally {
+    const unusedBlobs: string[] = [];
+    for (const entry of involved) {
+      try {
+        const file = assertSafeInPlaceTarget(task.workspace, entry.path, config, { allowMissing: true, checkSensitive: false });
+        const afterHash = diskHash(file);
+        if (afterHash === null) entry.current = null;
+        else if (afterHash === entry.current) {
+          if (added.includes(entry)) { manifest.entries = manifest.entries.filter(item => item !== entry); unusedBlobs.push(storeFile(task, entry.original!.blob)); }
+        } else { entry.current = afterHash; entry.tainted = true; }
+      } catch { entry.tainted = true; }
+      entry.pending = false; delete entry.pendingDelete;
+    }
+    manifest.removedDirs = manifest.removedDirs.filter(dir => {
+      if (!newlyRemoved.includes(dir)) return true;
+      try { const file = path.resolve(task.workspace, dir); assertDeletePath(plan.root, file, plan.rootStat); return !lstat(file)?.isDirectory(); }
+      catch { return true; }
+    });
+    // 先撤销清单引用，再清除未使用的 blob，避免中断后留下缺失引用。
+    saveManifest(task, manifest);
+    for (const blob of unusedBlobs) fs.unlinkSync(blob);
+  }
+}
 export function reconcilePending(task: InPlaceTask, config?: BridgeConfig): void {
   const manifest = readManifest(task);
   let changed = false;
   for (const entry of manifest.entries.filter(item => item.pending)) {
     try {
       const file = assertSafeInPlaceTarget(task.workspace, entry.path, config, { allowMissing: true, checkSensitive: false });
-      if (diskHash(file) !== entry.current) entry.tainted = true;
+      const nowHash = diskHash(file);
+      if (entry.pendingDelete) {
+        if (nowHash === null) entry.current = null;
+        else if (nowHash !== entry.current) { entry.current = nowHash; entry.tainted = true; }
+      } else if (nowHash !== entry.current) entry.tainted = true;
     } catch { entry.tainted = true; }
-    entry.pending = false; changed = true;
+    entry.pending = false; delete entry.pendingDelete; changed = true;
+  }
+  if (manifest.removedDirs?.length) {
+    const allCreated = new Set(manifest.entries.flatMap(entry => entry.createdDirs.map(key)));
+    const kept = manifest.removedDirs.filter(dir => {
+      try { const file = path.resolve(task.workspace, dir); assertNoLinks(task.workspace, file); return !lstat(file)?.isDirectory() || allCreated.has(key(dir)); }
+      catch { return true; }
+    });
+    if (kept.length !== manifest.removedDirs.length) { manifest.removedDirs = kept; changed = true; }
   }
   if (changed) saveManifest(task, manifest);
+}
+export function deletedFileHunk(relPath: string, blobFile: string, expectedSha: string): string {
+  if (!fs.existsSync(blobFile) || diskHash(blobFile) !== expectedSha) throw new BridgeError("BACKUP_CORRUPTED", "原始备份摘要不一致，无法审阅删除差异。");
+  const size = fs.statSync(blobFile).size;
+  if (size > 4 * 1024 * 1024) return `\n大文件已删除：${relPath}（${size} 字节，差异仅提供摘要，请在本机审阅）\n`;
+  const bytes = fs.readFileSync(blobFile);
+  if (bytes.includes(0)) return `\n二进制文件已删除：${relPath}（${bytes.length} 字节）\n`;
+  if (bytes.length > 256 * 1024) return `\n文本文件已删除：${relPath}（${bytes.length} 字节，体积较大仅提供摘要）\n`;
+  const text = bytes.toString("utf8"), lines = text ? text.split("\n") : [];
+  if (text.endsWith("\n")) lines.pop();
+  const hunk = lines.length ? `--- a/${relPath}\n+++ /dev/null\n@@ -1,${lines.length} +0,0 @@\n${lines.map(line => "-" + line).join("\n")}\n${text.endsWith("\n") ? "" : "\\ No newline at end of file\n"}` : "";
+  return `\ndiff --git a/${relPath} b/${relPath}\ndeleted file mode 100644\n${hunk}`;
 }
 export async function reviewInPlaceTask(task: InPlaceTask, config: BridgeConfig, filePath?: string, page = 1): Promise<string> {
   assertBackupBinding(task, config);
   const manifest = readManifest(task);
   const filter = filePath ? relative(task.workspace, assertFileAllowed(task.workspace, filePath, config)) : undefined;
-  const lines = [`任务 ${task.id}；模式：单文件备份原地修改。`];
-  for (const entry of manifest.entries.filter(item => !filter || key(item.path) === key(filter))) {
+  const lines = [`任务 ${task.id}；模式：文件与目录备份原地修改。`];
+  for (const entry of manifest.entries.filter(item => !filter || key(item.path) === key(filter) || key(item.path).startsWith(key(filter) + "/"))) {
     let file: string, current: string | null;
     try { file = assertSafeInPlaceTarget(task.workspace, entry.path, config, { allowMissing: true }); current = diskHash(file); }
     catch { lines.push(`${entry.path}：已隐藏内容（敏感规则、链接或路径安全检查未通过）。`); continue; }
     const originalSha = entry.original?.sha256 ?? null;
-    const deleted = current === null && entry.current !== null;
-    const status = deleted ? "D（任务之外被删除）" : current === originalSha ? "无变化" : current === null ? "D（任务之外被删除）" : entry.original ? "M" : "A";
+    if (current === null) {
+      if (entry.current !== null) lines.push(`D（任务之外被删除） ${entry.path} ⚠ 外部改动`, "文件已在任务之外被删除，请检查后收尾。");
+      else {
+        lines.push(`${originalSha === null ? "无变化" : "D"} ${entry.path}${entry.tainted ? " ⚠ 外部改动" : ""}`);
+        if (originalSha !== null && !entry.tainted) lines.push(deletedFileHunk(entry.path, storeFile(task, entry.original!.blob), originalSha));
+      }
+      continue;
+    }
+    const status = current === originalSha ? "无变化" : entry.original ? "M" : "A";
     lines.push(`${status} ${entry.path}${entry.tainted || current !== entry.current ? " ⚠ 外部改动" : ""}`);
-    if (deleted || current === null && current !== originalSha) { lines.push("文件已在任务之外被删除，请检查后收尾。"); continue; }
-    if (current === originalSha || current === null) continue;
+    if (current === originalSha) continue;
     if (!entry.original) { lines.push(newFileHunk(entry.path, file)); continue; }
     const blob = storeFile(task, entry.original.blob);
     if (!fs.existsSync(blob) || diskHash(blob) !== entry.original.sha256) throw new BridgeError("BACKUP_CORRUPTED", "原始备份摘要不一致，无法审阅。");
@@ -227,6 +345,14 @@ export async function reviewInPlaceTask(task: InPlaceTask, config: BridgeConfig,
       if (!inHunk && line.startsWith("+++ ")) return `+++ b/${entry.path}`;
       return line;
     }).join("\n"));
+  }
+  for (const dir of manifest.removedDirs ?? []) {
+    if (filter && key(dir) !== key(filter) && !key(dir).startsWith(key(filter) + "/")) continue;
+    try {
+      const file = path.resolve(task.workspace, dir);
+      assertNoLinks(task.workspace, file); assertFileAllowed(task.workspace, dir, config);
+      if (!lstat(file)) lines.push(`D ${dir}/（已删除目录）`);
+    } catch { lines.push(`${dir}/：已隐藏内容（敏感规则、链接或路径安全检查未通过）。`); }
   }
   return paginate(lines.join("\n"), page, `继续调用 dsh_review(task_id="${task.id}", page=${page + 1})`);
 }
@@ -267,6 +393,19 @@ export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig,
     if (state === "conflict") conflicts.push(`${entry.path}（备份：${task.backupDir}；${entry.original?.blob ?? "任务新建，无原始 blob"}）`);
     else if (state === "restore") restore.push(entry);
   }
+  for (const dirRel of manifest.removedDirs ?? []) {
+    try {
+      const dir = path.resolve(task.workspace, dirRel);
+      assertNoLinks(task.workspace, dir);
+      if (isForbiddenWorkspacePath(dir, config.projectRoot)) throw new Error("原目录位于禁入路径");
+      let current = task.workspace;
+      for (const part of path.relative(task.workspace, dir).split(path.sep).filter(Boolean)) {
+        current = path.join(current, part);
+        const st = lstat(current);
+        if (st && (!st.isDirectory() || st.isSymbolicLink())) { conflicts.push(`${dirRel}/（原目录或其父路径已被外部非目录对象占用）`); break; }
+      }
+    } catch { conflicts.push(`${dirRel}/（原目录路径安全检查未通过）`); }
+  }
   if (conflicts.length) throw new BridgeError("DISCARD_CONFLICT", `检测到外部改动或不安全路径，未修改任何文件：\n${conflicts.join("\n")}\n请手工处理后重试 discard，或用 keep 保留当前文件。`);
   task.cleanupAction = "discard"; persist(); await release();
   for (const entry of restore) {
@@ -283,7 +422,19 @@ export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig,
       } else if (lstat(file)) fs.unlinkSync(file);
     } catch { throw new BridgeError("RESTORE_FAILED", `恢复失败：${entry.path}；已保留备份，请检查外部改动与权限后重试相同 discard。`); }
   }
-  cleanCreatedDirs(task, manifest.entries.flatMap(entry => entry.createdDirs));
+  const protectedDirs = new Set<string>();
+  for (const dir of manifest.removedDirs ?? []) {
+    let current = dir;
+    while (current !== ".") { protectedDirs.add(key(current)); current = path.posix.dirname(current); }
+  }
+  cleanCreatedDirs(task, manifest.entries.flatMap(entry => entry.createdDirs).filter(dir => !protectedDirs.has(key(dir))));
+  for (const dirRel of [...(manifest.removedDirs ?? [])].sort((a, b) => a.split("/").length - b.split("/").length)) {
+    const dir = path.resolve(task.workspace, dirRel);
+    assertNoLinks(task.workspace, dir);
+    const stat = lstat(dir);
+    if (!stat) fs.mkdirSync(dir, { recursive: true });
+    else if (!stat.isDirectory()) throw new BridgeError("RESTORE_FAILED", `原目录恢复失败：${dirRel}，请保留备份并处理占用后重试 discard。`);
+  }
   removeStore(task, config); task.state = "discarded"; persist();
-  return "已逐字节还原原文件、删除任务新建文件并清理空目录与备份。";
+  return "已逐字节还原原文件并恢复原有空目录，删除任务新建文件并清理新建空目录与备份。";
 }

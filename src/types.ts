@@ -1,5 +1,9 @@
 ﻿export type SandboxMode = "read-only" | "workspace-write";
 export type WorkspaceAccess = "read-only" | "read-write";
+export interface PwshAccess {
+  readonly read_write: boolean;
+  readonly read_only: boolean;
+}
 export interface DshAgent {
   session: {
     header: { cwd: string };
@@ -48,13 +52,20 @@ export interface DshContext {
   };
   effect(callback: () => () => void | Promise<void>): unknown;
 }
+export interface SkillSettings {
+  readonly enabled: boolean;
+  readonly user_dir: string;
+  readonly workspace_skills: boolean;
+}
 export interface BridgeConfig {
+  readonly skills?: SkillSettings;
   readonly projectRoot: string;
   readonly configPath: string;
   readonly server: Readonly<{ host: string; port: number; public_base_url: string }>;
   readonly allowed_workspaces: readonly string[];
   readonly writable_workspaces: readonly string[];
   readonly readonly_workspaces?: readonly string[];
+  readonly pwsh_access?: PwshAccess;
   readonly security: Readonly<{
     blocked_file_patterns: readonly string[];
     history_scope: "allowed_only" | "all";

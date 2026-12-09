@@ -60,7 +60,7 @@ Remove-Item $msi -Force -ErrorAction SilentlyContinue
 if ($p.ExitCode -ne 0) { throw "Tailscale 安装失败，退出码: $($p.ExitCode)" }
 ```
 
-### Step 3：编译构建、跑通 35 组安全测试并初始化零额度环境（安装流程获授权时执行）
+### Step 3：编译构建、跑通全部安全测试并初始化零额度环境（安装流程获授权时执行）
 
 按顺序执行：
 
@@ -71,7 +71,7 @@ npm test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 ```
 
-- 验收目标：`dist\plugin.js` 已生成、`npm test` 全部 **35 组测试 `pass 35 / fail 0`**，且 `init_env.ps1` 输出 `独立 profile 配置自检通过；未修改 desktop profile`。
+- 验收目标：`dist\plugin.js` 已生成、`npm test` 全部测试通过（`fail 0`，测试组数以当前源码为准），且 `init_env.ps1` 输出 `独立 profile 配置自检通过；未修改 desktop profile`。
 - 注意：不要加 `-Force` 重跑已有 `.env`，除非用户明确要求重置全部本机密钥。
 
 ### Step 4：检查 Tailscale 登录状态与开启 Funnel `8787` 映射
@@ -124,8 +124,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 ### Step 7：按需配置工作区白名单与加固（可选）
 
-- 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改）或 `allowed_workspaces.read_only`（只读不改），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。
-- 可写目录中，有提交的 Git 仓库根目录自动使用外部 Worktree；普通目录或无提交仓库使用单文件备份后原地修改（禁止远程命令）。Git 子目录与异常元数据拒绝创建编辑任务；嵌套条目按最长路径匹配，同路径只读优先。
+- 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改，内含 `enable_pwsh` 与 `paths`）或 `allowed_workspaces.read_only`（只读不改，内含 `enable_pwsh` 与 `paths`），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。
+- `dsh_skill` 默认只读接入 `~/.agents/skills` 及指定白名单工作区的 `.agents/skills`，不执行脚本；`skills.user_dir` 禁止指向 `.claude/.codex/.dsh` 等禁入目录，目录联接与软链也不能绕过物理路径校验。
+- 可写目录中，有提交的 Git 仓库根目录自动使用外部 Worktree；普通目录或无提交仓库使用单文件备份后原地修改（命令执行权限由 `read_write.enable_pwsh` 与 `read_only.enable_pwsh` 分档控制）。Git 子目录与异常元数据拒绝创建编辑任务；嵌套条目按最长路径匹配，同路径只读优先。
 - 切回只读后已有任务仍可读取、审阅和收尾；移出白名单后任务保留但暂停访问，重新加入后收尾。配置热加载失败时所有编辑和命令熔断，旧快照仍可只读使用。原地 `discard` 先全量零写入预检，外部改动冲突必须人工处理或改用 `keep`；原地 `keep` 忽略 `commit_message` 并清理备份。
 - 询问用户是否需要：
   1. 将 `config.yaml` 中 `oauth.allow_dynamic_registration` 设为 `false`（锁死后续陌生客户端动态注册）；
