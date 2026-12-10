@@ -25,15 +25,171 @@ export function validateAuthorization(params, client, settings, probe = false) {
   if (params.resource && params.resource !== settings.baseUrl + "/mcp") return "资源地址与当前 MCP 不一致。";
   return undefined;
 }
+export const DEFAULT_REDIRECT_URI_PATTERNS = Object.freeze([
+  "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"
+]);
+const MAX_TOTAL_CLIENTS = 32;
+const MAX_PENDING_CLIENTS = 8;
+const DEFAULT_ACCESS_TOKEN_TTL_HOURS = 4;
+const DEFAULT_REFRESH_TOKEN_TTL_DAYS = 30;
+const DEFAULT_UNACTIVATED_CLIENT_TTL_MINUTES = 15;
+
+function invalidRedirectPattern(reason) {
+  const error = new Error(reason);
+  error.code = "REDIRECT_PATTERN_INVALID";
+  return error;
+}
+
+function hasEscapedTrailingDollar(pattern) {
+  let backslashes = 0;
+  for (let i = pattern.length - 2; i >= 0 && pattern[i] === "\\"; i--) {
+    backslashes++;
+  }
+  return backslashes % 2 === 1;
+}
+
+function validateHostPatternSegment(hostPart) {
+  // 禁止在主机段出现未转义 `.`、字面量 `?`（`\?`）、`\s`、`@`、端口 `:`、以及字符类内的越界符号（`.`、`?`、`/`、`@`、`:`、`\`、`^`）。
+  let inCharClass = false;
+  for (let i = 0; i < hostPart.length; i++) {
+    const ch = hostPart[i];
+    if (ch === "\\") {
+      const next = hostPart[i + 1];
+      if (!next) throw invalidRedirectPattern("回调地址正则主机段存在悬挂反斜杠。");
+      if (next === "?" || next === "s" || next === "S" || next === "@" || next === ":" || next === "/") {
+        throw invalidRedirectPattern("回调地址正则主机段禁止匹配查询符、空白、凭据或路径分隔符。");
+      }
+      if (inCharClass) {
+        throw invalidRedirectPattern("回调地址正则主机段字符类内禁止使用转义字符。");
+      }
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+        continue;
+      }
+      if (ch === "." || ch === "?" || ch === "/" || ch === "@" || ch === ":" || ch === "^") {
+        throw invalidRedirectPattern("回调地址正则主机段字符类禁止包含越界字符（. ? / @ : ^）。");
+      }
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === ".") {
+      throw invalidRedirectPattern("回调地址正则主机段禁止使用未转义通配点 .，请使用 \\. 匹配字面域名分隔符。");
+    }
+    if (ch === "@") {
+      throw invalidRedirectPattern("回调地址正则主机段禁止包含 @。");
+    }
+    if (ch === ":") {
+      const isNonCapturing = i >= 2 && hostPart[i - 2] === "(" && hostPart[i - 1] === "?";
+      if (!isNonCapturing) {
+        throw invalidRedirectPattern("回调地址正则主机段禁止匹配端口号冒号。");
+      }
+    }
+  }
+  if (!/(?:\\\.[a-z0-9-]+){2,}$/i.test(hostPart)) {
+    throw invalidRedirectPattern("回调地址正则主机段必须以明确的静态多级域名后缀结尾（例如 \\.googleusercontent\\.com）。");
+  }
+  try {
+    return new RegExp(`^${hostPart}$`);
+  } catch {
+    throw invalidRedirectPattern("回调地址正则主机段语法无效，无法编译。");
+  }
+}
+
+function compileRedirectPatternParts(pattern) {
+  if (typeof pattern !== "string" || pattern.length < 1 || pattern.length > 512 || /[\0\r\n]/.test(pattern)) {
+    throw invalidRedirectPattern("回调地址正则必须为 1~512 字符的单行字符串。");
+  }
+  if (!pattern.startsWith("^https://") || !pattern.endsWith("$") || hasEscapedTrailingDollar(pattern)) {
+    throw invalidRedirectPattern("回调地址正则必须以 ^https:// 开头并以未转义的 $ 结尾。");
+  }
+  const hostStart = "^https://".length;
+  const slashIdx = pattern.indexOf("/", hostStart);
+  if (slashIdx <= hostStart) {
+    throw invalidRedirectPattern("回调地址正则必须显式限定主机名后的路径段（包含 /）。");
+  }
+  let depth = 0;
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+      continue;
+    }
+    if (ch === ")") {
+      depth--;
+      if (depth < 0) throw invalidRedirectPattern("回调地址正则存在未配对的右括号。");
+      continue;
+    }
+    if (depth === 0 && ch === "|") {
+      throw invalidRedirectPattern("回调地址正则禁止出现顶层选择分支 |，请拆分为多条独立规则。");
+    }
+  }
+  if (depth !== 0 || inCharClass) {
+    throw invalidRedirectPattern("回调地址正则存在未闭合的分组或字符类。");
+  }
+  const hostPart = pattern.slice(hostStart, slashIdx);
+  const hostRegex = validateHostPatternSegment(hostPart);
+  try {
+    return { fullRegex: new RegExp(pattern), hostRegex };
+  } catch {
+    throw invalidRedirectPattern("回调地址正则语法无效，无法编译。");
+  }
+}
+
+// 仅允许锚定且限定静态多级域名与路径段的 HTTPS 正则，防止误配成开放重定向或顶层分支旁路。
+export function validateRedirectPattern(pattern) {
+  return compileRedirectPatternParts(pattern).fullRegex;
+}
+
 function redirectAllowed(uri, settings, probe) {
   try {
     const url = new URL(uri);
     if (url.protocol !== "https:" || url.username || url.password || url.hash || url.port) return false;
     if (settings.allowedRedirectUris.includes(uri)) return true;
-    if (/^https:\/\/oauth-redirect(?:-(?:sandbox|test))?\.googleusercontent\.com\/(?:r|a)\/user_bound_custom-mcp-[a-f0-9]{16,64}$/.test(uri)) return true;
+    const patterns = settings.allowedRedirectUriPatterns ?? DEFAULT_REDIRECT_URI_PATTERNS;
+    for (const pattern of patterns) {
+      try {
+        const { fullRegex, hostRegex } = compileRedirectPatternParts(pattern);
+        // 双重校验：先强制主机段仅匹配解析后的 url.hostname，再校验完整 URI，封死跨 authority 边界旁路。
+        if (hostRegex.test(url.hostname) && fullRegex.test(uri)) return true;
+      } catch {
+        // 运行期遇到非法模式直接拒绝，不因单条异常放行或中断整个校验。
+      }
+    }
     if (!probe) return false;
     return ["googleusercontent.com", "google.com", "googleapis.com"].some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
   } catch { return false; }
+}
+
+function isPendingUnactivated(client) {
+  return Object.hasOwn(client, "activated_at") && (client.activated_at === null || client.activated_at === undefined);
+}
+
+function isActivatedClient(client, activeTokenClientIds) {
+  if (Object.hasOwn(client, "activated_at")) {
+    return client.activated_at !== null && client.activated_at !== undefined;
+  }
+  // 兼容老版 clients.json（无 activated_at 键）：只要仍有活跃刷新令牌即视为已绑定。
+  return activeTokenClientIds.has(client.client_id);
 }
 export function requestOriginAllowed(headers, authMode, baseUrl, method, pathname) {
   const origin = headers.origin;
@@ -87,10 +243,41 @@ export class OAuthCore {
   get tokenFile() { return path.join(this.options.dataDir, "tokens.json"); }
   get clientFile() { return path.join(this.options.dataDir, "clients.json"); }
   now() { return this.options.now ? this.options.now() : Date.now(); }
-  clients(settings) {
+  pruneClients(settings, now = this.now()) {
     const dynamic = readList(this.clientFile);
+    const pendingTtlMs = Math.max(1, Number(settings.unactivatedClientTtlMinutes ?? DEFAULT_UNACTIVATED_CLIENT_TTL_MINUTES)) * 60_000;
+    const kept = dynamic.filter(client => {
+      // 仅清理带 activated_at: null 且超时的新版未激活客户端，老版无该键的记录绝不误删。
+      if (!isPendingUnactivated(client)) return true;
+      return now - Number(client.created_at || 0) <= pendingTtlMs;
+    });
+    if (kept.length !== dynamic.length) {
+      atomic(this.clientFile, kept);
+    }
+    return kept;
+  }
+  clients(settings, prune = false) {
+    const dynamic = prune ? this.pruneClients(settings) : readList(this.clientFile);
     if (!settings.clientId) return dynamic;
     return [...dynamic, { client_id: settings.clientId, client_secret_hash: hashToken(settings.clientSecret), redirect_uris: settings.allowedRedirectUris, token_endpoint_auth_method: "client_secret", preconfigured: true, client_name: "预配置客户端" }];
+  }
+  touchDynamicClient(clientId, now, grantType) {
+    if (!fs.existsSync(this.clientFile)) return;
+    const dynamic = readList(this.clientFile);
+    const entry = dynamic.find(item => item.client_id === clientId);
+    if (!entry) return;
+    if (grantType === "authorization_code") {
+      if (!Object.hasOwn(entry, "activated_at") || entry.activated_at === null || entry.activated_at === undefined) {
+        entry.activated_at = now;
+      }
+      entry.last_used_at = now;
+    } else if (grantType === "refresh_token") {
+      if (!Object.hasOwn(entry, "activated_at")) {
+        entry.activated_at = Number(entry.created_at || now);
+      }
+      entry.last_used_at = now;
+    }
+    atomic(this.clientFile, dynamic);
   }
   refreshTokens() {
     try {
@@ -134,7 +321,7 @@ export class OAuthCore {
   htmlReply(status, html, extraHeaders = {}) {
     return reply(status, html, { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", "referrer-policy": "same-origin", ...extraHeaders });
   }
-  issue(clientId, previous, requestedScope) {
+  issue(clientId, previous, requestedScope, grantType = previous ? "refresh_token" : "authorization_code") {
     const settings = this.settings();
     this.refreshTokens();
     if (previous && !this.tokens.some(token => token.refresh_hash === previous.refresh_hash && token.client_id === clientId)) return failure(400, "invalid_grant", "刷新令牌已被吊销，请重新授权。");
@@ -142,10 +329,21 @@ export class OAuthCore {
     const records = this.tokens.filter(token => token.refresh_expires_at > now && token.refresh_hash !== previous?.refresh_hash);
     if (records.length >= 128) return failure(429, "temporarily_unavailable", "有效连接数量达到上限，请先吊销不用的连接。");
     const accessToken = random(), refreshToken = random();
-    const expiresIn = Math.floor(settings.accessTokenTtlHours * 3600);
+    const accessTtlHours = Number(settings.accessTokenTtlHours ?? DEFAULT_ACCESS_TOKEN_TTL_HOURS);
+    const refreshTtlDays = Number(settings.refreshTokenTtlDays ?? DEFAULT_REFRESH_TOKEN_TTL_DAYS);
+    const expiresIn = Math.max(1, Math.floor(accessTtlHours * 3600));
     const scope = typeof requestedScope === "string" && requestedScope.trim() ? requestedScope.trim() : "mcp:tools";
-    records.push({ access_hash: hashToken(accessToken), refresh_hash: hashToken(refreshToken), access_expires_at: now + expiresIn * 1000, refresh_expires_at: now + 90 * 24 * 3600 * 1000, client_id: clientId, scope, created_at: now });
+    records.push({
+      access_hash: hashToken(accessToken),
+      refresh_hash: hashToken(refreshToken),
+      access_expires_at: now + expiresIn * 1000,
+      refresh_expires_at: now + refreshTtlDays * 24 * 3600 * 1000,
+      client_id: clientId,
+      scope,
+      created_at: now
+    });
     this.persistTokens(records);
+    this.touchDynamicClient(clientId, now, grantType);
     return reply(200, { access_token: accessToken, refresh_token: refreshToken, token_type: "Bearer", expires_in: expiresIn, scope });
   }
   async handle(request) {
@@ -156,15 +354,41 @@ export class OAuthCore {
     if (request.method === "GET" && route === "/.well-known/oauth-authorization-server") return reply(200, { issuer: settings.baseUrl, authorization_endpoint: settings.baseUrl + "/oauth/authorize", token_endpoint: settings.baseUrl + "/oauth/token", registration_endpoint: settings.baseUrl + "/oauth/register", response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"], scopes_supported: ["mcp:tools"] });
     if (request.method === "POST" && route === "/oauth/register") {
       if (!settings.allowDynamicRegistration) return failure(403, "registration_disabled", "动态注册已关闭。");
+      const now = this.now();
+      const clients = this.pruneClients(settings, now);
+      this.refreshTokens();
+      const activeTokenClientIds = new Set(this.tokens.filter(token => token.refresh_expires_at > now).map(token => token.client_id));
+      const lockAfterBind = settings.lockRegistrationAfterBind ?? true;
+      if (lockAfterBind && clients.some(client => isActivatedClient(client, activeTokenClientIds))) {
+        return failure(
+          403,
+          "registration_disabled",
+          "已完成首次授权绑定，动态客户端注册已自动收紧；如需新增或重新绑定，请运行 npm run clients:revoke 吊销旧客户端，或临时将 config.yaml 中 oauth.lock_registration_after_bind 设为 false。"
+        );
+      }
       const body = request.body || {};
       if (!Array.isArray(body.redirect_uris) || !body.redirect_uris.length || body.redirect_uris.length > 8 || !body.redirect_uris.every(uri => typeof uri === "string" && redirectAllowed(uri, settings, this.options.probe))) return failure(400, "invalid_redirect_uri", "必须提供白名单内的精确 HTTPS 回调地址；探针只接受 Google 域名后缀。");
       const method = body.token_endpoint_auth_method || "none";
       if (!["none", "client_secret_post", "client_secret_basic"].includes(method)) return failure(400, "invalid_client_metadata", "不支持该客户端认证方式。");
-      const clients = readList(this.clientFile);
-      if (clients.length >= 32) return failure(429, "registration_limit", "动态客户端已达到 32 个上限。");
+      const pendingCount = clients.filter(isPendingUnactivated).length;
+      if (pendingCount >= MAX_PENDING_CLIENTS) {
+        return failure(429, "registration_limit", "未激活动态客户端数量达到 8 个上限，请等待 15 分钟自动清理或运行 npm run clients:prune。");
+      }
+      if (clients.length >= MAX_TOTAL_CLIENTS) {
+        return failure(429, "registration_limit", "动态客户端已达到 32 个上限，请运行 npm run clients:list 查看并吊销不再使用的客户端。");
+      }
       const secret = random(), id = random();
       const name = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : "未命名客户端";
-      clients.push({ client_id: id, client_secret_hash: method === "none" ? undefined : hashToken(secret), redirect_uris: body.redirect_uris, client_name: name, token_endpoint_auth_method: method, created_at: this.now() });
+      clients.push({
+        client_id: id,
+        client_secret_hash: method === "none" ? undefined : hashToken(secret),
+        redirect_uris: body.redirect_uris,
+        client_name: name,
+        token_endpoint_auth_method: method,
+        created_at: now,
+        activated_at: null,
+        last_used_at: null
+      });
       atomic(this.clientFile, clients);
       this.options.onRegistration?.({ redirect_uris: body.redirect_uris, client_name: name });
       return reply(201, { client_id: id, ...(method === "none" ? {} : { client_secret: secret, client_secret_expires_at: 0 }), client_name: name, redirect_uris: body.redirect_uris, token_endpoint_auth_method: method, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
@@ -172,7 +396,7 @@ export class OAuthCore {
     if (request.method === "GET" && route === "/oauth/authorize") {
       const params = Object.fromEntries(url.searchParams);
       if ([...url.searchParams.keys()].some(key => url.searchParams.getAll(key).length > 1)) return failure(400, "invalid_request", "授权参数不可重复。");
-      const client = this.clients(settings).find(item => item.client_id === params.client_id);
+      const client = this.clients(settings, true).find(item => item.client_id === params.client_id);
       const invalid = validateAuthorization(params, client, settings, this.options.probe);
       if (invalid) return failure(400, "invalid_request", invalid);
       if (this.pending.size >= 128 || [...this.pending.values()].filter(item => item.params.client_id === params.client_id).length >= 16) return failure(429, "temporarily_unavailable", "待审批表单数量达到限额，请稍后重试。");
@@ -203,8 +427,10 @@ export class OAuthCore {
         }
         if (this.closed) return failure(503, "temporarily_unavailable", "授权服务正在关闭。");
         this.failureCount = 0;
-        const client = this.clients(this.settings()).find(item => item.client_id === pending.params.client_id);
-        const invalid = validateAuthorization(pending.params, client, this.settings(), this.options.probe);
+        const latestSettings = this.settings();
+        // 表单提交本身受 300 秒过期与本机审批密钥保护，此处不再按 15 分钟未激活 TTL 清理，避免用户在审批页输入密钥时被意外清除。
+        const client = this.clients(latestSettings, false).find(item => item.client_id === pending.params.client_id);
+        const invalid = validateAuthorization(pending.params, client, latestSettings, this.options.probe);
         if (invalid) return failure(400, "invalid_request", invalid);
         const code = random();
         if (this.codes.size >= 128) return failure(429, "temporarily_unavailable", "待兑换授权码达到限额，请稍后重试。");
@@ -229,18 +455,18 @@ export class OAuthCore {
       if (!client) return failure(401, "invalid_client", "客户端不存在。");
       const method = client.token_endpoint_auth_method;
       // Google DCR 注册时声明 client_secret_post，实际换票可能改发 Authorization: Basic；对所有机密客户端同时兼容两种标准传参并恒定时间核对哈希。
-      if (method !== "none" && (!client.client_secret_hash || !secret || !timingSafeEqual(Buffer.from(hashToken(String(secret)), "hex"), Buffer.from(client.client_secret_hash, "hex")))) return failure(401, "invalid_client", "客户端凭据无效。");
+      if (method !== "none" && (!client.client_secret_hash || !secret || !constantSecretEqual(hashToken(String(secret)), String(client.client_secret_hash)))) return failure(401, "invalid_client", "客户端凭据无效。");
       if (body.grant_type === "authorization_code") {
         const key = hashToken(String(body.code || "")), code = this.codes.get(key);
         if (!code || code.expiresAt <= this.now() || code.client_id !== clientId || code.redirect_uri !== body.redirect_uri || !redirectAllowed(code.redirect_uri, settings, this.options.probe) || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "") || pkceChallenge(body.code_verifier) !== code.code_challenge) return failure(400, "invalid_grant", "授权码、回调地址或 PKCE 校验无效。");
         this.codes.delete(key);
-        return this.issue(clientId, undefined, code.scope);
+        return this.issue(clientId, undefined, code.scope, "authorization_code");
       }
       if (body.grant_type === "refresh_token") {
         this.refreshTokens();
         const previous = this.tokens.find(token => token.refresh_hash === hashToken(String(body.refresh_token || "")) && token.client_id === clientId && token.refresh_expires_at > this.now());
         if (!previous) return failure(400, "invalid_grant", "刷新令牌无效、已过期或已轮换。");
-        return this.issue(clientId, previous, previous.scope);
+        return this.issue(clientId, previous, previous.scope, "refresh_token");
       }
       return failure(400, "unsupported_grant_type", "仅支持授权码与刷新令牌。");
     }

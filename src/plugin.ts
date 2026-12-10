@@ -4,10 +4,12 @@ import { ConfigLoader } from "./config_loader.js";
 import { WorktreeManager } from "./worktree_manager.js";
 import { ToolBridge } from "./tool_bridge.js";
 import { startHttpServer } from "./http_server.js";
+import { assertRuntimeCompatibility } from "./compat_check.js";
 
 export const name = "gemini-bridge";
 export const inject = ["agents", "tools", "jobs"];
 export async function apply(ctx: DshContext, _pluginConfig?: Record<string, unknown>): Promise<void> {
+  assertRuntimeCompatibility(ctx);
   const loader = new ConfigLoader();
   const config = loader.getConfigSnapshot();
   const detachController = ctx.jobs.attachController("gemini-bridge");

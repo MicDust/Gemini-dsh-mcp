@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
-import { OAuthCore, bearerExposureDenied, requestOriginAllowed } from "./oauth_core.mjs";
+import { DEFAULT_REDIRECT_URI_PATTERNS, OAuthCore, bearerExposureDenied, requestOriginAllowed } from "./oauth_core.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const envPath = path.join(projectRoot, ".env");
@@ -36,7 +36,19 @@ function log(event, metadata = {}) {
 }
 const oauth = new OAuthCore({
   dataDir: path.join(projectRoot, "data", "phase0"), probe: true,
-  getSettings: () => ({ baseUrl, adminSecret: env.ADMIN_APPROVAL_SECRET, clientId: env.OAUTH_CLIENT_ID, clientSecret: env.OAUTH_CLIENT_SECRET, allowedRedirectUris: ["https://oauth-redirect.googleusercontent.com/r/gemini", "https://vertexaisearch.cloud.google.com/oauth-redirect"], allowDynamicRegistration: true, accessTokenTtlHours: 720 }),
+  getSettings: () => ({
+    baseUrl,
+    adminSecret: env.ADMIN_APPROVAL_SECRET,
+    clientId: env.OAUTH_CLIENT_ID,
+    clientSecret: env.OAUTH_CLIENT_SECRET,
+    allowedRedirectUris: ["https://oauth-redirect.googleusercontent.com/r/gemini", "https://vertexaisearch.cloud.google.com/oauth-redirect"],
+    allowedRedirectUriPatterns: DEFAULT_REDIRECT_URI_PATTERNS,
+    allowDynamicRegistration: true,
+    lockRegistrationAfterBind: false,
+    unactivatedClientTtlMinutes: 15,
+    accessTokenTtlHours: 4,
+    refreshTokenTtlDays: 30
+  }),
   onRegistration: metadata => log("动态客户端注册", metadata),
   onRedirect: uri => { console.info(`\n【Google 精确 redirect_uri】\n${uri}\n请将这个完整地址复制到 config.yaml 的 oauth.allowed_redirect_uris。\n`); log("发现精确回调", { redirect_uri: uri }); }
 });

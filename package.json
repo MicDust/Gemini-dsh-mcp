@@ -9,10 +9,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "probe": "node ./scripts/probe_phase0.mjs",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/bridge.test.js"
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/bridge.test.js",
+    "clients:list": "node ./scripts/manage_clients.mjs list",
+    "clients:prune": "node ./scripts/manage_clients.mjs prune",
+    "clients:revoke": "node ./scripts/manage_clients.mjs revoke"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "~1.32.2",
     "yaml": "^2.7.0",
     "zod": "^3.24.0"
   },

@@ -1,6 +1,6 @@
 ﻿# Gemini Desktop ↔ 本地 DSH 纯手脚底座 MCP 桥接设计方案（v2.1 终审定稿版）
 
-> **版本与验证口径说明**：历史真机全链路基线来自 Windows 11 64-bit、`gemini-dsh-bridge 0.1.0`、`dsh 0.1.5-rc.1`、Node.js `v24.15.0`、Gemini Desktop `1.24.1`（OAuth 2.1 + Tailscale Funnel + Worktree + 多帧 Zstd 历史读取）。后续增量演进（两档权限、原地直改+私有快照+自动回收、双模式 `delete`、本地 `.agents/skills`、统一任务恢复视图与命令风险边界提示）均在 `tests/bridge.test.ts` 中补齐了离线自动化测试用例（含真实 Windows Git、模拟 `dsh` 上下文）；当前提交的编译构建、离线测试执行、真实 Windows ACL 写入拦截以及 Gemini Desktop 端到端联调需在部署机按版本单独核验（详见 `README.md` 版本基线与分层验证状态表及本文第 8 节）。
+> **版本与验证口径说明**：历史真机全链路基线来自 Windows 11 64-bit、`gemini-dsh-bridge 0.1.0`、`dsh 0.1.5-rc.1`、Node.js `v24.15.0`、Gemini Desktop `1.24.1`（OAuth 2.1 + Tailscale Funnel + Worktree + 多帧 Zstd 历史读取）。后续增量演进（两档权限、原地直改+私有快照+自动回收、双模式 `delete`、本地 `.agents/skills`、统一任务恢复视图与命令风险边界提示）均在 `tests/bridge.test.ts` 中补齐了离线自动化测试用例（含真实 Windows Git、模拟 `dsh` 上下文）；当前提交的编译构建、离线测试执行、真实 Windows ACL 写入拦截以及 Gemini Desktop 端到端联调需在部署机按版本单独核验（详见 `README.md` 版本基线与分层验证状态表及本文第 7 节）。
 
 ---
 
@@ -18,7 +18,7 @@
 | **公网通道成本** | 默认 Cloudflare Tunnel（需自购域名） | **Tailscale Funnel 个人免费版（永久 0 元、免买域名、自带受信 HTTPS 证书）** |
 | **写代码安全** | 笼统创建分支或子进程黑盒写入 | 默认原地直改 + 逐文件备份回滚 + Git 私有快照审阅；可选 Worktree；原地任务自动复用、过期自动保留清理 |
 | **命令执行边界** | 误以为沙盒能防一切读取 | 如实对齐 Windows `WRITE_RESTRICTED` 物理边界：**默认关闭远程命令执行（`enable_pwsh: false`）**，按需分档开启 |
-| **历史会话互通** | 不支持 | 兼容读取 `~/.dsh/sessions` 全部版本（`v0~v3` 走原生接口，`v4+` 走 Node 24 内置 `zlib.zstdDecompressSync`） |
+| **历史会话互通** | 不支持 | 因补丁已禁用 `session-persistence-jsonl`，`HistoryReader` 原生直读文件系统并逐帧解码 `v0~v4+` 的 `.jsonl` 与多帧 `.jsonl.zstd`（使用 Node 24 内置 `zlib.zstdDecompressSync`） |
 | **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **8 个核心工具**：只读免开任务（含 CodeGraph 代码关系检索），首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
 
 ---
@@ -37,13 +37,13 @@
 4. **Windows ACL 沙盒的真实物理边界（重要安全事实）**：
    - 实测本机 `G:\` 盘符未授予 `Everyone` 写权限（`icacls G:\` 核验通过），因此 `dsh-sandbox-windows-acl` 的**写入隔离**在本机完全生效。
    - 但 `dsh` 官方文档与源码明确：`WRITE_RESTRICTED` 受限令牌**仅限制写操作，不限制读取文件与建立网络连接**（`dsh-sandbox-windows-acl/README.zh.md:114`）。
-   - 因此：**文件读写搜索工具**可由桥接层代码 100% 锁死在白名单目录内；而一旦开放 **`pwsh` 任意命令执行**，子进程就能读取当前 Windows 账户可读的任意磁盘文件并联网外发。本方案默认关闭 `enable_pwsh`（见 4.3 节安全分级）。
+   - 因此：**文件读写搜索工具**可由桥接层代码 100% 锁死在白名单目录内；而一旦开放 **`pwsh` 任意命令执行**，子进程就能读取当前 Windows 账户可读的任意磁盘文件并联网外发。本方案默认关闭 `enable_pwsh`（见 4.2 节安全分级）。
 5. **Worktree `.git` 隔离与宿主代提交**：
    - 在隔离 Worktree 内，沙盒允许写 Worktree 根目录（含其中的 `.git` 引导文件），但**禁止写主仓库的 `.git` 目录**。
    - 这带来两个必然要求：① 沙盒内无法自行执行 `git commit`，必须在验收保留（`dsh_finish(keep)`）时由**宿主桥接器代为创建快照提交**，否则分支是空的；② 宿主桥接器对 Worktree 跑任何 `git` 命令时，严禁信任 Worktree 内的 `.git` 文件或钩子，必须显式传入 `--git-dir=<主仓库真实 worktree gitdir>`、`--work-tree=<worktree 目录>` 及 `-c core.hooksPath=NUL -c core.fsmonitor=false -c diff.external=`，彻底封死篡改 `.git` 触发宿主命令执行的逃逸链。
 6. **历史会话跨版本兼容**：
-   - 实测本机 `~/.dsh/sessions` 现有 45 个会话文件：`v0`（12 个）、`v3`（23 个）以及新版桌面端产生的 **`session.v4.jsonl.zstd`（10 个）**。
-   - 全局 CLI `0.1.5-rc.1` 的 `sessionPersistence` 最高只认到 `v3`（会静默跳过 `v4`）。桥接层历史读取器采用“双轨只读”：`v0~v3` 调 `sessionPersistence` 原生读取，`v4+` 使用本机 Node 24.15 内置的 `node:zlib.zstdDecompressSync` 解压提取对话文本，确保最近会话一个不漏。
+   - 实测本机 `~/.dsh/sessions` 同时存在 `v0`、`v3` 以及新版桌面端产生的多帧 `session.v4.jsonl.zstd`。
+   - 为保持零持久化副效应，`config/bridge.patch.yml` 已显式禁用 `session-persistence-jsonl` 等持久化插件；`src/history_reader.ts` 统一直接只读扫描 `~/.dsh/sessions` 文件系统，对 `.jsonl` 与多帧 `.jsonl.zstd`（`v0~v4+`）使用 Node 24 内置 `node:zlib.zstdDecompressSync` 按帧魔数逐帧解码并按最高版本去重，确保最近会话不遗漏且容忍尾部残缺帧。
 
 ---
 
@@ -57,33 +57,28 @@ Tailscale Funnel 免费公网入口 (https://<machine>.<tailnet>.ts.net → 0 �
    │  反向代理至本机回环 127.0.0.1:8787
    ▼
 本地 Node.js 桥接服务（dsh --profile gemini-bridge --patch ./config/bridge.patch.yml）
-   ├── [鉴权与协议网关] 单用户 OAuth 2.1 (精确回调白名单 + 首次绑定后关 DCR + 指数退避)
-   │                   + Streamable HTTP MCP (/mcp) + 操作审计日志 (logs/audit.jsonl)
+   ├── [启动兼容保险丝] compat_check.ts（校验 Node >= 24 / zstd、MCP SDK 1.12+ 契约与 dsh 宿主接口/版本）
+   ├── [鉴权与协议网关] 单用户 OAuth 2.1 (4h/30d TTL + 首次绑定自动锁定 DCR + 15m 未激活清理 + 可配回调正则 + 指数退避)
+   │                   + Streamable HTTP MCP (/mcp, Accept 兼容与 406 诊断) + 操作审计日志 (logs/audit.jsonl)
    ├── [权限与路径守卫] read_write / read_only 最长匹配 + 热加载失败写熔断 + 双向敏感过滤
    ├── [任务分流 probeGit] 默认原地修改，同工作区 acquire 复用；异常元数据拒绝
    │      ├── root/inside：inplace-<id> 文件备份 + refs/gemini/snap/<id> 编辑前私有快照
    │      ├── none/unborn：inplace-<id> 文件备份（不创建 Git 仓库）
    │      └── 可选 Worktree：仅 Git 根；task-<id> + 固定 gitdir + 宿主代提交
    │             原地 keep/自动回收保留改动并清双备份；discard 唯一来源为逐文件备份
-   └── [DSH 纯手脚内核]（物理禁用全部 LLM / Web / Telemetry / Tool-Jobs 唤醒）
+   └── [DSH 纯手脚内核]（物理禁用全部 LLM / Web / Telemetry / Persistence / Tool-Jobs 唤醒）
           ├── ctx.agents + agent.session.append("sandbox/mode")（绑定工作区与读写策略）
-          ├── ctx.tools.execute({ callId, name, arguments, agent, signal })
+          ├── ctx.tools.execute({ callId, name, arguments, agent, signal }) + 结构化错误码优先翻译
           │      └── 复用 dsh 原生 read / write / edit (含先读后改版本锁) / glob / grep
           ├── (可选开关) pwsh + ctx.jobs 后台任务流式读取与强杀
-          └── ctx.sessionPersistence + Node 24 Built-in Zstd → 读取 v0~v4+ 历史会话
+          └── HistoryReader 直读文件系统 + Node 24 Built-in Zstd 逐帧解码 → 读取 v0~v4+ 历史会话
 ```
 
 ---
 
 ## 4. 核心模块与安全设计
 
-### 4.1 Phase 0 先行探针原则（避免盲目铺开）
-在编写完整业务代码前，先用最小探针脚本验证三件事：
-1. 本机免费 Tailscale Funnel 与当前网络环境（含本地代理软件共存情况）能否稳定暴露 `https://*.ts.net/mcp`；
-2. 你的 Google 账号在 Gemini Desktop / 网页端 `Connected Apps → Custom apps` 能否正常发起 OAuth 握手，并抓出 Google 实际发送的精确 `redirect_uri`；
-3. 实测 Gemini 云端单次 MCP 工具调用的真实超时秒数。
-
-### 4.2 配置文件与白名单延迟维护（`config.yaml`）
+### 4.1 配置文件与白名单热维护（`config.yaml`）
 支持两档白名单和空子键，保存后下一次工具调用生效，**无需重启服务**。仓库默认提交的 `config.yaml` 保持空白名单与命令关闭（部署前请在本机按实际授权填写）；以下为配置格式示例：
 
 ```yaml
@@ -136,18 +131,23 @@ isolation:
   max_git_snapshots_per_repo: 10         # 整数 1～100
 
 oauth:
-  # 首次在 Gemini 完成绑定后建议改为 false，彻底关闭动态客户端注册接口
   allow_dynamic_registration: true
-  access_token_ttl_hours: 720
-  # 经 Phase 0 实测确认后仅保留精确回调地址，不使用宽泛域名通配
+  # 首次授权绑定完成后自动锁定新动态客户端注册；如需重绑可运行 npm run clients:revoke 或临时设为 false
+  lock_registration_after_bind: true
+  unactivated_client_ttl_minutes: 15
+  access_token_ttl_hours: 4
+  refresh_token_ttl_days: 30
   allowed_redirect_uris:
     - "https://oauth-redirect.googleusercontent.com/r/gemini"
     - "https://vertexaisearch.cloud.google.com/oauth-redirect"
+  # 可选：自定义回调正则（缺省使用内置 Google 官方精确模式，显式写 [] 关闭正则匹配）
+  # allowed_redirect_uri_patterns:
+  #   - "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"
 ```
 
 `BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
 
-### 4.2.1 私有快照、任务恢复与自动回收
+### 4.1.1 私有快照、任务恢复与自动回收
 
 - `isolation` 严格拒绝未知键。新字段在类型中可选，由 isolationSettings 统一补缺省；强制 Worktree 目录经路径展开及真实路径验证，错误加载继续沿用旧快照并熔断写入。
 - 原地任务持久化可选 git（toplevel/commonDir/pathspec）、snap（ref/commit/head/takenAt/files/skipped）和 lastActiveAt（旧记录取 createdAt）。恢复校验精确 ref 名、40/64 位提交、路径与禁入规则；引用缺失或不匹配则清 snap、告警并继续用逐文件备份。Agent 懒创建并记忆化创建中的 Promise，避免并发读取重复创建；内存提示和 Promise 不写入索引。
@@ -158,14 +158,14 @@ oauth:
 - 每仓库引用上限先删除非活跃任务且超过一小时的孤儿，再摘最旧任务的快照引用；任务和逐文件备份保留。无索引的备份目录不自动删除。
 - Git 与 CodeGraph 子进程通过独占临时文件描述符传递字节，兼容 Windows 受限环境的命名管道限制；异步等待、保留超时及每路 16 MiB 输出上限，完成后清理临时文件，不经 Shell。
 
-### 4.3 命令执行（`pwsh`）的分档安全控制
+### 4.2 命令执行（`pwsh`）的分档安全控制
 由于 Windows 自带 `WRITE_RESTRICTED` 沙盒不限制读取磁盘其他文件与联网，命令执行在 `allowed_workspaces.read_write` 与 `allowed_workspaces.read_only` 两档内各自通过 `enable_pwsh` 精细控制（任一档位为 `true` 时向 MCP 注册 `dsh_pwsh` 与 `dsh_job`）：
 - **两档全关（`enable_pwsh: false`）**：默认注册 8 个代码探索、CodeGraph 关系检索、修改、Diff 审查、历史与技能查看工具（skills.enabled 关闭后减少 1 个），不开放任意命令执行。
 - **`read_write.enable_pwsh: true`**：Worktree 副本、普通/无提交可写目录用 `workspace-write`；Git 原地任务（含 inside）无论是否传 task_id，一律另建临时 Agent 用 `read-only`，防止写入真实 `.git/hooks` 与 `.git/config`。
 - **`read_only.enable_pwsh: true`**：允许对只读档目录免建任务直接传 `workspace` 运行查看或诊断命令，全程强制使用 `read-only`（Windows `WRITE_RESTRICTED`）沙盒；已有任务热切回只读档后执行命令也会自动降级为只读沙盒。
 - 如需进一步封死命令跨目录读取，可新建专用低权限 Windows 本地账户运行桥接服务并仅授予目标目录 NTFS 权限。
 
-### 4.4 双向路径守卫与防逃逸细节
+### 4.3 双向路径守卫与防逃逸细节
 1. **入参物理路径校验**：`dsh` 自身的 `read` 不限制读工作区外文件，且 `workspace-write` 允许写私有临时目录；因此**桥接层必须在调用 `ctx.tools.execute` 之前自行强制校验物理路径**（`fs.realpathSync.native`，新建文件校验最近已存在父目录），确保 100% 落在目标工作区或对应 Worktree 内，并拦截 `blocked_file_patterns`。
 2. **搜索结果二次清洗**：`glob` 与 `grep` 搜索整个目录时，桥接层对返回的每一条文件路径再次匹配 `blocked_file_patterns`，自动剔除命中敏感模式的条目；若结果超长触发 `dsh` 本地 `spill` 临时文件提示，桥接层自动剥离本地临时路径并替换为 `offset` 分页续读指引。
 3. **操作审计留痕**：直接调用 `ctx.tools.execute` 不会自动写入 `dsh` 对话事件流；桥接层独立将每次工具调用的时间、参数摘要与结果状态追加写入 `logs/audit.jsonl`。
@@ -173,10 +173,17 @@ oauth:
 5. **原地文件与目录防护**：写入只接受独立普通文件；删除逐段 lstat 拒绝链接、跨卷与类型变化，并逐节点检查敏感、禁入及嵌套只读规则。原地文件 nlink === 1；单次删除最多 512 节点、深度 32，原始备份每文件 32 MiB、每任务 64 MiB、原有目录记录 1024 项。最近现存父目录经 assertRepoMatchesTask 检查：none/unborn 仅限无 Git 任务，root/inside 必须与任务仓库绑定一致，嵌套其他仓库及 unknown 拒绝。最后一次 await 后预检、备份、删除与 finally 对账同步执行。Windows 仅 EPERM/EACCES 时重检并 chmod 后重试一次；外部托管区、清单和 blob 均校验绑定及链接。
 6. **备份状态与回滚**：`manifest.json` 用 UTF-8 BOM 原子落盘，首次写入或删除前保存原字节 blob 并置 pending；删除另置可选 pendingDelete、以 removedDirs 记录原有目录，成功删除将 current 置 null。备份失败清理本批 blob；部分删除按实际磁盘结果撤掉未使用的新条目并清除 pending，不将未删文件误标 tainted。重启分别对账普通写入和主动删除；外部改动标记永不自动清除。discard 全量检查 blob、路径、磁盘版本及原目录占用，冲突零写入；通过后释放 Agent、逐文件 fsync/rename 恢复或移除新建文件，计算原有目录与全部祖先的保护集，再清理非保护的新建空目录，最后自浅到深逐级 mkdir 恢复原有空目录。中断可重试；禁止原文件/目录类型互换，允许同名文件重写和原目录内重建文件。
 
-### 4.5 OAuth 2.1 与 Tailscale Funnel 反代加固
+### 4.4 OAuth 2.1、客户端生命周期与 Tailscale Funnel 反代加固
 1. **防锁死防爆破**：Tailscale Funnel 转发到 `127.0.0.1:8787` 的流量源地址均为本机回环，不能按 IP 限流，也不能做“输错 5 次彻底锁死账号”（否则外网恶意扫描会把你自己锁在门外）。正确做法：**全局并发审批互斥 + 输错后响应延迟按指数退避（1s → 2s → 4s → 最高 15s） + 32 字节高熵 `ADMIN_APPROVAL_SECRET`（`crypto.timingSafeEqual`） + 表单 CSRF 校验**。
-2. **防调试模式误暴露**：当 `AUTH_MODE=bearer`（仅限本地测试）时，若请求携带 `Tailscale-User-*`、`X-Forwarded-For` 或非本机 `Host` 头，服务端立即以 `403` 拒绝，防止静态调试模式意外暴露到公网。
-3. **凭据零明文落盘**：已签发的 `access_token` / `refresh_token` 在 `data/tokens.json` 中仅保存 SHA-256 哈希与过期时间戳；提供 `scripts/revoke_tokens.ps1` 支持随时一键吊销全部连接。
+2. **默认短令牌 + 首次绑定自动锁定 DCR + 未激活清理**：默认访问令牌 `4` 小时、刷新令牌 `30` 天滑动续期（旧配置显式大于 24 小时仍兼容加载并打印一次告警）；新注册客户端写入 `activated_at: null`，未完成换票超过 `15` 分钟自动清理且并发未激活上限 `8` 个，防止公网刷满 `32` 个总槽位；一旦首次通过 `authorization_code` 换票激活且 `lock_registration_after_bind: true`，自动拒绝后续陌生动态注册（兼容旧版无 `activated_at` 字段的客户端记录，绝不误删老连接）。
+3. **可配置安全回调正则**：默认使用 `DEFAULT_REDIRECT_URI_PATTERNS` 精确匹配 Google 动态回调，支持通过 `oauth.allowed_redirect_uri_patterns` 扩展或设为 `[]` 关闭正则，加载与运行期强制校验 `^https://.../...$`、静态多级域名后缀、禁止开放通配与顶层 `|` 旁路。
+4. **防调试模式误暴露**：当 `AUTH_MODE=bearer`（仅限本地测试）时，若请求携带 `Tailscale-User-*`、`X-Forwarded-For` 或非本机 `Host` 头，服务端立即以 `403` 拒绝，防止静态调试模式意外暴露到公网。
+5. **凭据零明文落盘与精准吊销**：已签发的 `access_token` / `refresh_token` 与客户端密钥在 `data/tokens.json`、`data/clients.json` 中仅保存 SHA-256 哈希；提供 `scripts/manage_clients.mjs`（`npm run clients:list` / `clients:prune` / `clients:revoke`）按“先清令牌、再清客户端”顺序原子吊销并立即热生效，也保留 `scripts/revoke_tokens.ps1` 仅清空令牌。
+
+### 4.5 外部依赖兼容性保险丝与错误码映射
+1. **启动与运行时兼容校验（`src/compat_check.ts`）**：`plugin.ts` 与 `http_server.ts` 入口校验 Node.js `>= 24` 与内置 `zstdDecompressSync`、`@modelcontextprotocol/sdk` 版本（`package.json` 锁定 `~1.32.2`，运行期校验 `1.12+` 与无状态 JSON 传输构造契约）及 `dsh` 宿主 `agents/tools/jobs/effect` 契约与版本（`< 0.1.5` 拦截，`0.2+` 默认中文告警、`DSH_BRIDGE_STRICT_COMPAT=1` 拦截）。
+2. **结构化错误码优先翻译（`src/tool_bridge.ts`）**：`mapDshToolError` 第一级按 `dsh` `info.code`（`FS_NOT_FOUND`、`FS_EDIT_NOT_FOUND`、`FS_AMBIGUOUS_EDIT`、`FS_NOT_TEXT`、`FS_TOO_LARGE`、`FS_SANDBOX_DENIED`、`SEARCH_INVALID_PATTERN`、`SEARCH_TIMEOUT_MS` 等）映射为不含物理路径的中文建议，仅在无结构化码时对参数错误做受限文本兜底。
+3. **MCP 无状态 `Accept` 兼容封装（`src/http_server.ts`）**：`normalizeStatelessMcpHeaders` 统一剥离 `mcp-session-id` 并补全缺省或 `*/*` 的 `Accept` 头，同时在响应为 `406` 时打印显式升级兼容告警。
 
 ---
 
@@ -238,56 +245,77 @@ oauth:
 
 ```text
 gemini-dsh-bridge\
-├── DESIGN.md                  # 本终审设计文档
-├── package.json               # Node 24 + TypeScript + @modelcontextprotocol/sdk + zod + yaml
-├── tsconfig.json
+├── README.md                  # 项目说明、隐私边界提示、快速安装与分层验证状态
+├── DESIGN.md                  # 当前架构设计、安全契约与历史演进记录
+├── AGENTS.md                  # AI Agent 自动化安装流水线与十一大真机联调避坑指南
+├── CLAUDE.md                  # Claude Code 项目入口指引
+├── LICENSE                    # MIT 开源许可证
+├── package.json               # Node 24 + TypeScript + @modelcontextprotocol/sdk(~1.32.2) + zod + yaml
+├── package-lock.json          # 依赖锁文件
+├── tsconfig.json              # 插件正式编译配置
+├── tsconfig.test.json         # 测试编译配置
 ├── .env.example               # 端口与鉴权环境变量模板
-├── .gitignore                 # 忽略 .env、data/、logs/、dist/、node_modules/
-├── config.yaml                # read_write / read_only 两档白名单、敏感规则、命令开关（热加载）
+├── .gitignore                 # 忽略 .env、data/、logs/、dist/、dist-test/、node_modules/
+├── config.yaml                # read_write / read_only 两档白名单、敏感规则、OAuth 安全策略（热加载）
 ├── config/
-│   └── bridge.patch.yml       # dsh 补丁：禁用全部 LLM/Web/Telemetry/Tool-Jobs，挂载 ../dist/plugin.js
+│   └── bridge.patch.yml       # dsh 补丁：禁用全部 LLM/Web/Telemetry/Persistence/Tool-Jobs，挂载 ../dist/plugin.js
 ├── src/
-│   ├── plugin.ts              # dsh Cordis 插件入口与生命周期托管
-│   ├── config_loader.ts       # config.yaml 热读取、禁入目录校验、物理路径与敏感文件双向过滤
+│   ├── plugin.ts              # dsh Cordis 插件入口、启动兼容检查与生命周期托管
+│   ├── types.ts               # 宿主上下文、配置快照与工具响应共享类型定义
+│   ├── common.ts              # BridgeError、96KB 截断分页、敏感信息脱敏与异步串行队列
+│   ├── compat_check.ts        # Node / MCP SDK / dsh 版本与接口契约启动保险丝
+│   ├── audit_logger.ts        # logs/audit.jsonl 脱敏元数据审计记录器
+│   ├── config_loader.ts       # config.yaml 热读取、禁入目录校验、回调正则校验与敏感文件双向过滤
 │   ├── worktree_manager.ts    # 双模式任务与恢复、Git 探测、安全 --git-dir、宿主代提交
 │   ├── git_snapshot.ts        # Git 私有基线、其他变化审阅与引用生命周期
 │   ├── task_reaper.ts         # TTL、LRU、保护与容量迟滞的纯计算
-│   ├── process_runner.ts     # 异步子进程的原始字节输入输出、超时及输出上限
-│   ├── in_place_backup.ts    # 文件备份、目录恢复、删除对账、差异审阅和冲突回滚
+│   ├── process_runner.ts      # 异步子进程的原始字节输入输出、超时及输出上限
+│   ├── in_place_backup.ts     # 文件备份、目录恢复、删除对账、差异审阅和冲突回滚
 │   ├── safe_delete.ts         # 双模式共用的子树预检、节点即时重检与自底向上删除
-│   ├── tool_bridge.ts         # 8(+2) 个 MCP 工具编排、96KB 分页截断、分键并发锁、超时转后台与 ctx.tools / ctx.jobs 适配
+│   ├── tool_bridge.ts         # 8(+2) 个 MCP 工具编排、结构化错误码映射、96KB 分页截断、分键并发锁与超时转后台
 │   ├── codegraph_reader.ts    # 本机 CodeGraph 只读索引检索、白名单边界校验、无 Shell 调用与敏感片段过滤
 │   ├── skill_reader.ts        # .agents/skills 只读发现、正文与附属文本读取、路径守卫
-│   ├── history_reader.ts      # sessionPersistence (v0~v3) + Node 24 zlib zstd (v4+) 历史读取与脱敏
-│   ├── oauth.ts               # OAuth 2.1 (RFC 9728/8414 + PKCE S256 + 精确回调 + 指数退避 + 哈希存储)
-│   └── http_server.ts         # 127.0.0.1 绑定、反代防误暴露校验与 Streamable HTTP /mcp 挂载
+│   ├── history_reader.ts      # 文件系统直读 + Node 24 zlib zstd 逐帧解码（v0~v4+）历史读取与脱敏
+│   ├── oauth.ts               # 桥接 OAuth 配置适配器（复用 scripts/oauth_core.mjs）
+│   └── http_server.ts         # 127.0.0.1 绑定、Accept 头兼容与 406 诊断、反代防误暴露与 Streamable HTTP /mcp 挂载
 ├── scripts/
-│   ├── probe_phase0.ps1       # Phase 0 最小连通性探针启动脚本（先行验证 Gemini Custom Apps 握手）
+│   ├── oauth_core.mjs         # 零依赖 OAuth 2.1 内核（DCR 自动收紧、未激活清理、可配回调正则、PKCE S256、指数退避）
+│   ├── oauth_core.d.mts       # oauth_core.mjs TypeScript 类型声明
+│   ├── manage_clients.mjs     # 本地客户端查看、过期清理与精准/全部吊销脚本
+│   ├── manage_clients.d.mts   # manage_clients.mjs TypeScript 类型声明
+│   ├── manage_clients.ps1     # manage_clients.mjs PowerShell 包装脚本
+│   ├── probe_phase0.mjs       # Phase 0 最小连通性探针服务端实现
+│   ├── probe_phase0.ps1       # Phase 0 最小连通性探针启动脚本
 │   ├── init_env.ps1           # 生成 .env 强随机密钥 + 初始化 gemini-bridge profile（不动 desktop）
-│   ├── start_bridge.ps1       # 启动桥接服务
-│   ├── revoke_tokens.ps1      # 一键吊销所有已签发 OAuth Token
+│   ├── start_bridge.ps1       # 启动正式桥接服务
+│   ├── revoke_tokens.ps1      # 一键清空已签发 OAuth Token
+│   ├── watch_gemini.ps1       # OnGemini 模式后台无窗守护脚本
 │   └── register_autostart.ps1 # （可选）注册 Windows 后台自启计划任务
 └── tests/
-    └── bridge.test.ts         # 自动化安全与闭环验收测试
+    └── bridge.test.ts         # 全仓编码守卫与自动化安全/闭环验收测试
 ```
 
 ---
 
-## 7. 分阶段实施路线与验收红线
-
-1. **阶段一（Phase 0 连通性实测，约 15 分钟）**：跑通 `Tailscale Funnel` + 极简 OAuth/MCP 探针，在你的 Gemini Desktop 里完成一次真机绑定测试，锁定 Google 精确 `redirect_uri` 与超时窗口。
-2. **阶段二（DSH 零 LLM 插件内核与安全护栏）**：初始化 `gemini-bridge` profile，验证 `--dump-config` 中所有 LLM 与外发模块全部 `disabled: true`；实现双向路径守卫、外部 Git Worktree 隔离器与宿主安全代提交。
-3. **阶段三（8+2 工具桥接与 `v0~v4+` 历史解码）**：接通 `dsh_codegraph`、`dsh_inspect`、`dsh_edit`、`dsh_review`、`dsh_finish`、`dsh_history`、`dsh_skill`（及受开关控制的 `dsh_pwsh`/`dsh_job`）。
-4. **阶段四（全套安全自动化验收）**：覆盖空白名单拦截、软链/`..` 路径逃逸拦截、`grep` 敏感文件二次过滤、篡改 Worktree `.git` 防逃逸、主工作区零污染快照提交、OAuth PKCE 闭环与反代防误暴露测试。
-
-## 8. 原地备份模式的限制与验收状态
+## 7. 原地备份模式的限制与验收状态
 
 - 管理任务 `dsh_edit` 触碰的文件与主动删除的原有目录结构，支持宿主级 delete 清理沙盒因缺少受限 SID 而无法移除的工作区内临时目录（如 PyInstaller `_MEI*`）；原目录立即变化，不是完整目录快照，也不是跨文件原子事务。当 `read_write.enable_pwsh: true` 时允许在原地目录执行命令，但命令自行产生的非 `dsh_edit` 文件改动不受备份跟踪（若命令修改了已备份文件，`discard` 会检测出冲突并零写入拦截）。原始字节与空目录可恢复，不恢复自定义 NTFS ACL、只读属性、时间戳、备用数据流等元数据。
 - 外部程序与桥接器之间没有文件系统互斥。每次写入和恢复前检查路径/摘要，回滚阶段逐文件原子替换，但不能消除本机进程在检查与操作之间的竞争；执行期间应避免外部同时写入。
 - tainted 永不自动清除；人工恢复到原始状态可跳过该文件后继续 discard。执行阶段中断保留备份，重试相同 discard。备份损坏需人工处理，缺失清单只允许 keep 释放。
 - 全部逐文件备份在外部托管区；无索引的 task-* / inplace-* 目录只告警，不删除。已索引原地任务按期限和容量自动 keep，之后不能撤销；明文备份应按工作区数据同等保护。
 - 兼容旧索引（mode 缺省为 worktree）及旧清单。降级至支持原地删除的上一版时，带 git 绑定的原地任务仅可收尾、不能继续编辑；更早版本须先收尾。
-- `tests/bridge.test.ts` 覆盖基础安全护栏、双模式编辑与删除、Git 私有快照与自动回收、本地 `.agents/skills` 只读加载以及 `workspace_list` 统一恢复视图与命令风险边界等离线自动化用例（含真实 Windows Git、模拟 `dsh` 上下文）。每次发布或变更后需分别在本机核验 `npm run build`、`npm test` 离线通过情况，以及真实 Windows ACL 写入限制与 Gemini Desktop 端到端绑定结果，不将离线用例通过等同于真机全链路已验收。
+- `tests/bridge.test.ts` 覆盖基础安全护栏、双模式编辑与删除、Git 私有快照与自动回收、本地 `.agents/skills` 只读加载、`workspace_list` 统一恢复视图与命令风险边界、以及 OAuth 安全默认值 / 客户端管理 / 依赖兼容检查 / 结构化错误码映射等离线自动化用例（含真实 Windows Git、模拟 `dsh` 上下文）。每次发布或变更后需分别在本机核验 `npm run build`、`npm test` 离线通过情况，以及真实 Windows ACL 写入限制与 Gemini Desktop 端到端绑定结果，不将离线用例通过等同于真机全链路已验收。
+
+---
+
+## 8. 历史演进与阶段基线记录
+
+以下记录项目从 Phase 0 探针到当前架构的实施阶段与背景：
+
+1. **阶段一（Phase 0 连通性实测）**：先以最小探针脚本验证免费 Tailscale Funnel 暴露 `https://*.ts.net/mcp`、实测 Google Gemini Custom Apps 实际发起的 OAuth 握手与动态 `redirect_uri` 格式，以及云端调用超时窗口。
+2. **阶段二（DSH 零 LLM 插件内核与安全护栏）**：初始化独立 `gemini-bridge` profile，核验 `--dump-config` 中所有 LLM、外联与持久化插件均 `disabled: true`；落地双向路径守卫、外部 Git Worktree 隔离器与宿主安全代提交。
+3. **阶段三（8+2 工具桥接与 `v0~v4+` 历史解码）**：接通 `workspace_list`、`dsh_codegraph`、`dsh_inspect`、`dsh_edit`、`dsh_review`、`dsh_finish`、`dsh_history`、`dsh_skill`（及受开关控制的 `dsh_pwsh`/`dsh_job`），并支持默认原地直改+私有快照+自动回收与双模式 `delete`。
+4. **阶段四（安全加固与依赖保险丝）**：收紧 OAuth 默认 TTL（4h/30d）、落地首次绑定后自动锁定 DCR 与 15 分钟未激活清理、提供 `manage_clients` 管理脚本、增加 Node/SDK/`dsh` 兼容保险丝与结构化错误码映射，并持续在 `tests/bridge.test.ts` 维护全套安全回归测试。
 
 ## 9. 已知体验边界与后续演进待办（TODO）
 

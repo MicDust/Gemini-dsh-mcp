@@ -14,10 +14,12 @@ import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/wor
 import { deletedFileHunk, executeInPlaceDelete, MAX_DELETE_DEPTH, MAX_DELETE_NODES, MAX_REMOVED_DIRS, MAX_TASK_BACKUP_BYTES, prepareInPlaceWrite, reconcilePending, type BackupManifest } from "../src/in_place_backup.js";
 import { prepareDelete } from "../src/safe_delete.js";
 import { HistoryReader, decodeSession, scanZstdFrames } from "../src/history_reader.js";
-import { ToolBridge } from "../src/tool_bridge.js";
-import { HttpGateway, memoryMcpDispatch, startHttpServer } from "../src/http_server.js";
-import { constantSecretEqual, hashToken, pkceChallenge, validateAuthorization } from "../src/oauth.js";
+import { ToolBridge, mapDshToolError } from "../src/tool_bridge.js";
+import { HttpGateway, memoryMcpDispatch, normalizeStatelessMcpHeaders, startHttpServer } from "../src/http_server.js";
+import { DEFAULT_REDIRECT_URI_PATTERNS, constantSecretEqual, hashToken, pkceChallenge, validateAuthorization, validateRedirectPattern } from "../src/oauth.js";
 import { OAuthCore, type HttpInput, type HttpOutput, type OAuthSettings } from "../scripts/oauth_core.mjs";
+import { inspectClients, prunePendingClients, revokeClients, runCli } from "../scripts/manage_clients.mjs";
+import { assertDshCompatibility, assertMcpSdkCompatibility, assertNodeCompatibility, assertRuntimeCompatibility, parseSemver } from "../src/compat_check.js";
 import { summarizeArguments } from "../src/audit_logger.js";
 import { GitSnapshot, type SnapshotPort } from "../src/git_snapshot.js";
 import { planReap } from "../src/task_reaper.js";
@@ -38,7 +40,15 @@ function configFor(directory: string): BridgeConfig {
     server: { host: "127.0.0.1", port: 8787, public_base_url: "https://bridge.example.test" },
     allowed_workspaces: [repo], writable_workspaces: [repo], readonly_workspaces: [], security: { blocked_file_patterns: [], history_scope: "allowed_only", enable_pwsh: false },
     isolation: { worktree_root: path.join(directory, "worktrees"), branch_prefix: "task/gemini-" },
-    oauth: { allow_dynamic_registration: true, access_token_ttl_hours: 720, allowed_redirect_uris: ["https://oauth-redirect.googleusercontent.com/r/gemini"] },
+    oauth: {
+      allow_dynamic_registration: true,
+      lock_registration_after_bind: true,
+      unactivated_client_ttl_minutes: 15,
+      access_token_ttl_hours: 4,
+      refresh_token_ttl_days: 30,
+      allowed_redirect_uris: ["https://oauth-redirect.googleusercontent.com/r/gemini"],
+      allowed_redirect_uri_patterns: DEFAULT_REDIRECT_URI_PATTERNS
+    },
     env: { authMode: "oauth", adminSecret: secret(), clientId: "测试客户端", clientSecret: secret(), staticToken: secret(), dshHome: path.join(directory, "history") }
   };
 }
@@ -961,7 +971,19 @@ test("两档内嵌 enable_pwsh 解析、免任务执行、Git 主库只读沙盒
   await api.bridge.dispose();
 });
 function oauthSettings(config: BridgeConfig): OAuthSettings {
-  return { baseUrl: config.server.public_base_url, adminSecret: config.env.adminSecret, clientId: config.env.clientId, clientSecret: config.env.clientSecret, allowedRedirectUris: config.oauth.allowed_redirect_uris, allowDynamicRegistration: true, accessTokenTtlHours: 720 };
+  return {
+    baseUrl: config.server.public_base_url,
+    adminSecret: config.env.adminSecret,
+    clientId: config.env.clientId,
+    clientSecret: config.env.clientSecret,
+    allowedRedirectUris: config.oauth.allowed_redirect_uris,
+    allowedRedirectUriPatterns: config.oauth.allowed_redirect_uri_patterns,
+    allowDynamicRegistration: config.oauth.allow_dynamic_registration,
+    lockRegistrationAfterBind: config.oauth.lock_registration_after_bind,
+    unactivatedClientTtlMinutes: config.oauth.unactivated_client_ttl_minutes,
+    accessTokenTtlHours: config.oauth.access_token_ttl_hours,
+    refreshTokenTtlDays: config.oauth.refresh_token_ttl_days
+  };
 }
 function parsed(output: HttpOutput): Record<string, unknown> { return JSON.parse(output.body) as Record<string, unknown>; }
 function formValues(output: HttpOutput): { csrf: string; cookie: string } {
@@ -1333,6 +1355,7 @@ test("动态客户端密钥仅存哈希，授权码与访问令牌到期后拒�
   const directory = temporary(t), config = configFor(directory), settings = oauthSettings(config);
   let now = Date.now();
   const core = new OAuthCore({ dataDir: path.join(directory, "oauth"), getSettings: () => settings, now: () => now }); t.after(() => core.dispose());
+  assert.equal((await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: ["https://google.example.invalid/redirect"] } })).status, 400);
   const registered = await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [settings.allowedRedirectUris[0]], token_endpoint_auth_method: "client_secret_post" } });
   const client = parsed(registered), clientId = String(client.client_id), clientSecret = String(client.client_secret);
   assert.ok(!fs.readFileSync(path.join(directory, "oauth", "clients.json"), "utf8").includes(clientSecret));
@@ -1354,9 +1377,8 @@ test("动态客户端密钥仅存哈希，授权码与访问令牌到期后拒�
   assert.equal((await core.handle({ method: "POST", url: "/oauth/token", headers: { authorization: basicAuth }, body: { grant_type: "authorization_code", redirect_uri: settings.allowedRedirectUris[0], code: basicCode, code_verifier: verifier } })).status, 200);
   const token = parsed(await core.handle({ method: "POST", url: "/oauth/token", headers: {}, body }));
   assert.equal(core.authorizeBearer("Bearer " + String(token.access_token)), true);
-  now += 720 * 3600 * 1000 + 1;
+  now += settings.accessTokenTtlHours * 3600 * 1000 + 1;
   assert.equal(core.authorizeBearer("Bearer " + String(token.access_token)), false);
-  assert.equal((await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: ["https://google.example.invalid/redirect"] } })).status, 400);
 });
 test("KeyedQueue 同键串行、异键并行、超时放弃及多键顺序获取", async () => {
   const queue = new KeyedQueue();
@@ -1916,4 +1938,547 @@ test("workspace_list 展示命令安全边界、统一任务恢复状态与未�
   await api.manager.finishTask(config, String(inPlaceView.task_id), "keep");
   await api.manager.finishTask(config, wtTask.id, "discard");
   await api.bridge.dispose();
+});
+
+test("本机与标准默认 config.yaml 零告警加载，兼容旧版配置并拦截危险回调正则", t => {
+  const directory = temporary(t);
+  // 1) 校验仓库根目录当前 config.yaml 可零告警正常加载（本机允许通过 skip-worktree 配置个人白名单与命令档位）。
+  const localRoot = path.join(directory, "local-copy");
+  fs.mkdirSync(localRoot, { recursive: true });
+  fs.copyFileSync(path.join(sourceRoot, "config.yaml"), path.join(localRoot, "config.yaml"));
+  fs.writeFileSync(
+    path.join(localRoot, ".env"),
+    `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=本机校验\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`
+  );
+  const localWarnings: string[] = [];
+  const localLoader = new ConfigLoader(localRoot, message => localWarnings.push(message));
+  const localSnap = localLoader.getConfigSnapshot();
+  assert.equal(localLoader.lastError(), undefined);
+  assert.deepEqual(localWarnings, []);
+  assert.equal(localSnap.oauth.access_token_ttl_hours, 4);
+  assert.equal(localSnap.oauth.refresh_token_ttl_days, 30);
+  assert.equal(localSnap.oauth.lock_registration_after_bind, true);
+  assert.equal(localSnap.oauth.unactivated_client_ttl_minutes, 15);
+
+  // 2) 校验标准空白默认模板（两档空路径、命令关闭、缺省 OAuth 新字段时回退安全默认值）。
+  const defaultRoot = path.join(directory, "default-template");
+  fs.mkdirSync(defaultRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(defaultRoot, "config.yaml"),
+    "\uFEFF" + [
+      "server:",
+      '  host: "127.0.0.1"',
+      "  port: 8787",
+      '  public_base_url: ""',
+      "allowed_workspaces:",
+      "  read_write:",
+      "    enable_pwsh: false",
+      "    paths: []",
+      "  read_only:",
+      "    enable_pwsh: false",
+      "    paths: []",
+      "security:",
+      "  blocked_file_patterns: []",
+      '  history_scope: "allowed_only"',
+      "isolation:",
+      `  worktree_root: ${JSON.stringify(path.join(directory, "wt-default"))}`,
+      '  branch_prefix: "task/gemini-"',
+      "oauth: {}"
+    ].join("\n") + "\n"
+  );
+  fs.writeFileSync(
+    path.join(defaultRoot, ".env"),
+    `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=默认校验\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`
+  );
+  const defaultWarnings: string[] = [];
+  const defaultLoader = new ConfigLoader(defaultRoot, message => defaultWarnings.push(message));
+  const defaultSnap = defaultLoader.getConfigSnapshot();
+  assert.equal(defaultLoader.lastError(), undefined);
+  assert.deepEqual(defaultWarnings, []);
+  assert.equal(defaultSnap.oauth.access_token_ttl_hours, 4);
+  assert.equal(defaultSnap.oauth.refresh_token_ttl_days, 30);
+  assert.equal(defaultSnap.oauth.lock_registration_after_bind, true);
+  assert.equal(defaultSnap.oauth.unactivated_client_ttl_minutes, 15);
+  assert.deepEqual([...defaultSnap.oauth.allowed_redirect_uri_patterns], [...DEFAULT_REDIRECT_URI_PATTERNS]);
+  assert.deepEqual(defaultSnap.pwsh_access, { read_write: false, read_only: false });
+
+  // 旧版配置缺省新增 OAuth 字段、且带 access_token_ttl_hours: 720 与旧 security.enable_pwsh 应兼容加载且告警不重复刷屏。
+  const legacyRoot = path.join(directory, "legacy");
+  const ws = path.join(directory, "ws");
+  fs.mkdirSync(legacyRoot, { recursive: true });
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(
+    path.join(legacyRoot, ".env"),
+    `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=旧配置\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`
+  );
+  const baseLegacyYaml = [
+    'server:',
+    '  host: "127.0.0.1"',
+    '  port: 8787',
+    '  public_base_url: "https://bridge.example.test"',
+    'allowed_workspaces:',
+    `  read_write: [${JSON.stringify(ws)}]`,
+    '  read_only: []',
+    'security:',
+    '  blocked_file_patterns: []',
+    '  history_scope: "allowed_only"',
+    '  enable_pwsh: false',
+    'isolation:',
+    `  worktree_root: ${JSON.stringify(path.join(directory, "wt-legacy"))}`,
+    '  branch_prefix: "task/gemini-"',
+    'oauth:',
+    '  allow_dynamic_registration: true',
+    '  access_token_ttl_hours: 720',
+    '  allowed_redirect_uris:',
+    '    - "https://oauth-redirect.googleusercontent.com/r/gemini"'
+  ].join("\n");
+  fs.writeFileSync(path.join(legacyRoot, "config.yaml"), "\uFEFF" + baseLegacyYaml);
+  const legacyWarnings: string[] = [];
+  const legacyLoader = new ConfigLoader(legacyRoot, message => legacyWarnings.push(message));
+  const legacySnap = legacyLoader.getConfigSnapshot();
+  assert.equal(legacyLoader.lastError(), undefined);
+  assert.equal(legacySnap.oauth.lock_registration_after_bind, true);
+  assert.equal(legacySnap.oauth.unactivated_client_ttl_minutes, 15);
+  assert.equal(legacySnap.oauth.refresh_token_ttl_days, 30);
+  assert.equal(legacySnap.oauth.access_token_ttl_hours, 720);
+  assert.equal(legacyWarnings.filter(item => item.includes("超过 24 小时")).length, 1);
+  // 文件签名未变化时再次读取不得重复告警。
+  assert.equal(legacyLoader.getConfigSnapshot(), legacySnap);
+  assert.equal(legacyWarnings.filter(item => item.includes("超过 24 小时")).length, 1);
+
+  // 危险回调正则与非法 TTL 必须被拒绝，并保留上一份合法快照且设置 lastError。
+  const dangerousPatterns = [
+    "^https://.*$",
+    "^https://[^/]+/r$",
+    "^https://evil\\.com|a\\.googleusercontent\\.com/r$",
+    "^https://a\\.googleusercontent\\.com/r|^https://evil\\.com/x$",
+    "^https://evil\\.com\\?a\\.googleusercontent\\.com/r$",
+    "^https://.{1,20}\\.googleusercontent\\.com/r$",
+    "^https://[a-z.?]+\\.googleusercontent\\.com/r$",
+    "^https://a\\.googleusercontent\\.com/r\\$",
+    "https://oauth-redirect.googleusercontent.com/r",
+    "^https://a\\.googleusercontent\\.com$",
+    "^https://a\\.googleusercontent\\.com:8443/r$"
+  ];
+  for (const bad of dangerousPatterns) {
+    assert.throws(() => validateRedirectPattern(bad), { code: "REDIRECT_PATTERN_INVALID" });
+    fs.writeFileSync(
+      path.join(legacyRoot, "config.yaml"),
+      `\uFEFF${baseLegacyYaml}\n  allowed_redirect_uri_patterns:\n    - ${JSON.stringify(bad)}\n`
+    );
+    assert.equal(legacyLoader.getConfigSnapshot(), legacySnap);
+    assert.ok(legacyLoader.lastError());
+  }
+  fs.writeFileSync(
+    path.join(legacyRoot, "config.yaml"),
+    `\uFEFF${baseLegacyYaml}\n  unactivated_client_ttl_minutes: 0\n`
+  );
+  assert.equal(legacyLoader.getConfigSnapshot(), legacySnap);
+  assert.ok(legacyLoader.lastError());
+  fs.writeFileSync(
+    path.join(legacyRoot, "config.yaml"),
+    `\uFEFF${baseLegacyYaml}\n  refresh_token_ttl_days: 366\n`
+  );
+  assert.equal(legacyLoader.getConfigSnapshot(), legacySnap);
+  assert.ok(legacyLoader.lastError());
+});
+
+test("动态回调正则可配置化覆盖与关闭（[] 仅认精确 URI）", async t => {
+  const directory = temporary(t), config = configFor(directory);
+  const googleDynamic = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567";
+  const partnerDynamic = "https://custom.partner.example.com/oauth/a1b2c3d4";
+  let patterns: readonly string[] = ["^https://custom\\.partner\\.example\\.com/oauth/[a-f0-9]{8}$"];
+  const core = new OAuthCore({
+    dataDir: path.join(directory, "oauth"),
+    getSettings: () => ({
+      ...oauthSettings(config),
+      lockRegistrationAfterBind: false,
+      allowedRedirectUriPatterns: patterns
+    })
+  });
+  t.after(() => core.dispose());
+
+  // 自定义模式覆盖后，匹配自定义模式的回调通过，默认 Google 动态回调反而被拒。
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [googleDynamic] } })).status,
+    400
+  );
+  const regPartner = await core.handle({
+    method: "POST",
+    url: "/oauth/register",
+    headers: {},
+    body: { redirect_uris: [partnerDynamic], token_endpoint_auth_method: "none" }
+  });
+  assert.equal(regPartner.status, 201);
+  const verifier = randomBytes(48).toString("base64url");
+  const authUrl = "/oauth/authorize?" + new URLSearchParams({
+    client_id: String(parsed(regPartner).client_id),
+    response_type: "code",
+    redirect_uri: partnerDynamic,
+    state: "st-partner",
+    code_challenge_method: "S256",
+    code_challenge: pkceChallenge(verifier)
+  });
+  const form = formValues(await core.handle({ method: "GET", url: authUrl, headers: {} }));
+  const approved = await core.handle({
+    method: "POST",
+    url: "/oauth/authorize",
+    headers: { cookie: form.cookie },
+    body: { csrf: form.csrf, approval_secret: config.env.adminSecret }
+  });
+  assert.equal(approved.status, 302);
+
+  // 显式传空数组 [] 时关闭动态正则，仅精确 allowed_redirect_uris 可注册。
+  patterns = [];
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [googleDynamic] } })).status,
+    400
+  );
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] } })).status,
+    201
+  );
+});
+
+test("DCR 首次绑定自动收紧、未激活过期清理、并发槽位上限与老版 clients.json 兼容", async t => {
+  const directory = temporary(t), config = configFor(directory);
+  const dataDir = path.join(directory, "oauth");
+  let now = Date.parse("2026-12-10T00:00:00Z");
+  let lockRegistrationAfterBind = true;
+  const settings = (): OAuthSettings => ({
+    ...oauthSettings(config),
+    lockRegistrationAfterBind,
+    unactivatedClientTtlMinutes: 15,
+    accessTokenTtlHours: 4,
+    refreshTokenTtlDays: 30
+  });
+  const core = new OAuthCore({ dataDir, getSettings: settings, now: () => now });
+  t.after(() => core.dispose());
+
+  // 连续注册 8 个未激活客户端，第 9 个触发 429 上限保护；推进时钟超过 15 分钟后自动清理并恢复。
+  for (let i = 0; i < 8; i++) {
+    const r = await core.handle({
+      method: "POST",
+      url: "/oauth/register",
+      headers: {},
+      body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: `待激活-${i}` }
+    });
+    assert.equal(r.status, 201);
+  }
+  const ninth = await core.handle({
+    method: "POST",
+    url: "/oauth/register",
+    headers: {},
+    body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: "超限" }
+  });
+  assert.equal(ninth.status, 429);
+  now += 15 * 60_000 + 1;
+
+  // 过期清理后重新注册客户端 A；仅拿到 authorization_code 尚未换票时仍未锁定 DCR。
+  const regA = await core.handle({
+    method: "POST",
+    url: "/oauth/register",
+    headers: {},
+    body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: "主客户端A", token_endpoint_auth_method: "none" }
+  });
+  assert.equal(regA.status, 201);
+  const clientA = String(parsed(regA).client_id);
+  const clientsAfterPrune = JSON.parse(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8").replace(/^\uFEFF/, "")) as Array<Record<string, unknown>>;
+  assert.equal(clientsAfterPrune.length, 1);
+  assert.equal(clientsAfterPrune[0].activated_at, null);
+
+  const verifier = randomBytes(48).toString("base64url");
+  const authUrl = "/oauth/authorize?" + new URLSearchParams({
+    client_id: clientA,
+    response_type: "code",
+    redirect_uri: config.oauth.allowed_redirect_uris[0],
+    state: "st-a",
+    code_challenge_method: "S256",
+    code_challenge: pkceChallenge(verifier)
+  });
+  const form = formValues(await core.handle({ method: "GET", url: authUrl, headers: {} }));
+  const approved = await core.handle({
+    method: "POST",
+    url: "/oauth/authorize",
+    headers: { cookie: form.cookie },
+    body: { csrf: form.csrf, approval_secret: config.env.adminSecret }
+  });
+  assert.equal(approved.status, 302);
+  const code = new URL(approved.headers.location).searchParams.get("code")!;
+
+  // 尚未换票激活前仍可注册第二个待激活客户端。
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] } })).status,
+    201
+  );
+
+  // 客户端 A 完成 authorization_code 首次换票后激活，DCR 自动收紧返回 403。
+  const tokenResp = await core.handle({
+    method: "POST",
+    url: "/oauth/token",
+    headers: {},
+    body: { grant_type: "authorization_code", client_id: clientA, redirect_uri: config.oauth.allowed_redirect_uris[0], code, code_verifier: verifier }
+  });
+  assert.equal(tokenResp.status, 200);
+  const issued = parsed(tokenResp);
+  assert.equal(issued.expires_in, 4 * 3600);
+  const blockedDcr = await core.handle({
+    method: "POST",
+    url: "/oauth/register",
+    headers: {},
+    body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] }
+  });
+  assert.equal(blockedDcr.status, 403);
+  assert.match(blockedDcr.body, /clients:revoke|lock_registration_after_bind/);
+
+  // 已绑定客户端 A 可持续 refresh_token 滑动续期 30 天，旧 refresh_token 立即作废。
+  now += 20 * 24 * 3600 * 1000;
+  const refreshed = await core.handle({
+    method: "POST",
+    url: "/oauth/token",
+    headers: {},
+    body: { grant_type: "refresh_token", client_id: clientA, refresh_token: String(issued.refresh_token) }
+  });
+  assert.equal(refreshed.status, 200);
+  assert.equal(parsed(refreshed).expires_in, 4 * 3600);
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/token", headers: {}, body: { grant_type: "refresh_token", client_id: clientA, refresh_token: String(issued.refresh_token) } })).status,
+    400
+  );
+  const tokenList = JSON.parse(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8").replace(/^\uFEFF/, "")) as Array<{ refresh_expires_at: number }>;
+  assert.equal(tokenList[0].refresh_expires_at, now + 30 * 24 * 3600 * 1000);
+
+  // 临时热关闭 lock_registration_after_bind 后恢复允许注册；再切回 true 后吊销客户端 A 同样自动恢复开放。
+  lockRegistrationAfterBind = false;
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] } })).status,
+    201
+  );
+  lockRegistrationAfterBind = true;
+  assert.equal(revokeClients({ dataDir, clientId: clientA }).found, true);
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] } })).status,
+    201
+  );
+
+  // 老版 clients.json（缺少 activated_at 键）绝不被清理误删，可正常续期并阻断陌生 DCR。
+  const legacyDir = path.join(directory, "legacy-oauth");
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const legacyRefresh = "legacy-refresh-token-value";
+  const legacyCreated = now - 3 * 3600 * 1000;
+  fs.writeFileSync(
+    path.join(legacyDir, "clients.json"),
+    "\uFEFF" + JSON.stringify([{
+      client_id: "legacy-client-1",
+      redirect_uris: [config.oauth.allowed_redirect_uris[0]],
+      client_name: "旧版已绑定客户端",
+      token_endpoint_auth_method: "none",
+      created_at: legacyCreated
+    }], null, 2)
+  );
+  fs.writeFileSync(
+    path.join(legacyDir, "tokens.json"),
+    "\uFEFF" + JSON.stringify([{
+      access_hash: hashToken("legacy-access"),
+      refresh_hash: hashToken(legacyRefresh),
+      access_expires_at: now + 3600_000,
+      refresh_expires_at: now + 10 * 24 * 3600 * 1000,
+      client_id: "legacy-client-1",
+      scope: "mcp:tools",
+      created_at: legacyCreated
+    }], null, 2)
+  );
+  const legacyCore = new OAuthCore({ dataDir: legacyDir, getSettings: settings, now: () => now });
+  t.after(() => legacyCore.dispose());
+  now += 60 * 60_000;
+  assert.equal(
+    (await legacyCore.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]] } })).status,
+    403
+  );
+  const legacyRenew = await legacyCore.handle({
+    method: "POST",
+    url: "/oauth/token",
+    headers: {},
+    body: { grant_type: "refresh_token", client_id: "legacy-client-1", refresh_token: legacyRefresh }
+  });
+  assert.equal(legacyRenew.status, 200);
+  const upgradedClients = JSON.parse(fs.readFileSync(path.join(legacyDir, "clients.json"), "utf8").replace(/^\uFEFF/, "")) as Array<Record<string, unknown>>;
+  assert.equal(upgradedClients.length, 1);
+  assert.equal(typeof upgradedClients[0].activated_at, "number");
+});
+
+test("本地客户端查看、过期清理与精准吊销脚本脱敏且实时联动 OAuthCore", async t => {
+  const directory = temporary(t), config = configFor(directory);
+  const dataDir = path.join(directory, "manage-oauth");
+  let now = Date.parse("2026-12-10T01:00:00Z");
+  const core = new OAuthCore({
+    dataDir,
+    getSettings: () => ({ ...oauthSettings(config), lockRegistrationAfterBind: false }),
+    now: () => now
+  });
+  t.after(() => core.dispose());
+
+  // 注册两个客户端并激活其中一个，再注入一个老版客户端与一个已过期未激活客户端。
+  const reg1 = await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: "活跃端", token_endpoint_auth_method: "client_secret_post" } });
+  const c1 = String(parsed(reg1).client_id), s1 = String(parsed(reg1).client_secret);
+  const verifier = randomBytes(48).toString("base64url");
+  const url = "/oauth/authorize?" + new URLSearchParams({ client_id: c1, response_type: "code", redirect_uri: config.oauth.allowed_redirect_uris[0], state: "s1", code_challenge_method: "S256", code_challenge: pkceChallenge(verifier) });
+  const form = formValues(await core.handle({ method: "GET", url, headers: {} }));
+  const approved = await core.handle({ method: "POST", url: "/oauth/authorize", headers: { cookie: form.cookie }, body: { csrf: form.csrf, approval_secret: config.env.adminSecret } });
+  const code = new URL(approved.headers.location).searchParams.get("code")!;
+  const tok1 = parsed(await core.handle({ method: "POST", url: "/oauth/token", headers: {}, body: { grant_type: "authorization_code", client_id: c1, client_secret: s1, redirect_uri: config.oauth.allowed_redirect_uris[0], code, code_verifier: verifier } }));
+  const access1 = String(tok1.access_token), refresh1 = String(tok1.refresh_token);
+
+  const regExpired = await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: "过期未激活" } });
+  const cExpired = String(parsed(regExpired).client_id);
+  now += 20 * 60_000;
+  const regFresh = await core.handle({ method: "POST", url: "/oauth/register", headers: {}, body: { redirect_uris: [config.oauth.allowed_redirect_uris[0]], client_name: "新鲜未激活" } });
+  const cFresh = String(parsed(regFresh).client_id);
+
+  // 追加一条老版无 activated_at 记录（无活跃令牌），验证分类为 legacy 且不被 prune 删除。
+  const rawClients = JSON.parse(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8").replace(/^\uFEFF/, "")) as Array<Record<string, unknown>>;
+  rawClients.push({ client_id: "legacy-idle", client_name: "旧版空闲", redirect_uris: [config.oauth.allowed_redirect_uris[0]], token_endpoint_auth_method: "none", created_at: now - 3600_000 });
+  fs.writeFileSync(path.join(dataDir, "clients.json"), "\uFEFF" + JSON.stringify(rawClients, null, 2));
+
+  const inspected = inspectClients({ projectRoot: config.projectRoot, dataDir, now, ttlMinutes: 15 });
+  assert.equal(inspected.dcr_locked_by_binding, true);
+  const byId = new Map(inspected.clients.map(item => [item.client_id, item]));
+  assert.equal(byId.get(c1)?.status, "activated");
+  assert.equal(byId.get(c1)?.active_access_tokens, 1);
+  assert.equal(byId.get(c1)?.active_refresh_tokens, 1);
+  assert.equal(byId.get(cFresh)?.status, "pending");
+  assert.equal(byId.get("legacy-idle")?.status, "legacy");
+  // 注意：regFresh 触发过 OAuthCore 的 pruneClients，cExpired 已被清理；手动再塞一条已过期验证 prunePendingClients。
+  assert.equal(byId.has(cExpired), false);
+  const raw2 = JSON.parse(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8").replace(/^\uFEFF/, "")) as Array<Record<string, unknown>>;
+  raw2.push({ client_id: "expired-manual", client_name: "手工过期", redirect_uris: [], token_endpoint_auth_method: "none", created_at: now - 30 * 60_000, activated_at: null, last_used_at: null });
+  fs.writeFileSync(path.join(dataDir, "clients.json"), "\uFEFF" + JSON.stringify(raw2, null, 2));
+  const inspected2 = inspectClients({ projectRoot: config.projectRoot, dataDir, now, ttlMinutes: 15 });
+  assert.equal(inspected2.clients.find(item => item.client_id === "expired-manual")?.status, "expired_pending");
+  const serialized = JSON.stringify(inspected2);
+  assert.doesNotMatch(serialized, /client_secret_hash|access_hash|refresh_hash/);
+  assert.ok(!serialized.includes(hashToken(s1)));
+  assert.ok(!serialized.includes(hashToken(access1)));
+
+  const pruned = prunePendingClients({ dataDir, now, ttlMinutes: 15 });
+  assert.deepEqual(pruned.removedIds, ["expired-manual"]);
+  assert.equal(pruned.remaining, 3);
+
+  // 精准吊销 c1：同一运行中 OAuthCore 立即拒绝旧 access_token 与 refresh_token，且其他客户端保留。
+  assert.equal(core.authorizeBearer("Bearer " + access1), true);
+  const revoked = revokeClients({ dataDir, clientId: c1 });
+  assert.equal(revoked.found, true);
+  assert.equal(revoked.removedClients, 1);
+  assert.equal(revoked.removedTokens, 1);
+  assert.equal(core.authorizeBearer("Bearer " + access1), false);
+  assert.equal(
+    (await core.handle({ method: "POST", url: "/oauth/token", headers: {}, body: { grant_type: "refresh_token", client_id: c1, client_secret: s1, refresh_token: refresh1 } })).status,
+    401
+  );
+  assert.equal(inspectClients({ dataDir, now, ttlMinutes: 15 }).clients.some(item => item.client_id === cFresh), true);
+
+  // CLI 指定不存在 clientId 返回退出码 2；--data-dir 缺值或空值必须立即退 1 防误操作默认目录；全部吊销幂等返回 0；损坏 JSON 返回退出码 1 且不覆盖文件。
+  assert.equal(runCli(["revoke", "--all", "--data-dir"]), 1);
+  assert.equal(runCli(["list", "--data-dir="]), 1);
+  assert.equal(runCli(["list", "--data-dir", "--json"]), 1);
+  assert.equal(runCli(["revoke", "--client-id", "not-exists", "--data-dir", dataDir, "--json"]), 2);
+  assert.equal(revokeClients({ dataDir, all: true }).found, true);
+  assert.equal(revokeClients({ dataDir, all: true }).removedClients, 0);
+  const brokenDir = path.join(directory, "broken-oauth");
+  fs.mkdirSync(brokenDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenDir, "clients.json"), "{损坏的JSON");
+  assert.equal(runCli(["list", "--data-dir", brokenDir]), 1);
+  assert.equal(fs.readFileSync(path.join(brokenDir, "clients.json"), "utf8"), "{损坏的JSON");
+});
+
+test("启动兼容性保险丝（Node / MCP SDK / dsh）与 HTTP Accept 兼容规范化", () => {
+  assert.deepEqual(parseSemver("v24.15.0"), { major: 24, minor: 15, patch: 0 });
+  assert.deepEqual(parseSemver("0.1.5-rc.1"), { major: 0, minor: 1, patch: 5, prerelease: "rc.1" });
+  assert.equal(parseSemver("invalid"), undefined);
+
+  // 当前真实环境与合法 mock DshContext 应全部通过。
+  const { ctx } = mockContext();
+  assert.doesNotThrow(() => assertRuntimeCompatibility(ctx, { readDshVersion: () => "0.1.5-rc.1" }));
+
+  // Node / zstd 失败路径（传 null 而非 undefined，避免触发默认参数）。
+  assert.throws(() => assertNodeCompatibility("22.12.0", () => Buffer.alloc(0)), { code: "COMPAT_NODE_UNSUPPORTED" });
+  assert.throws(() => assertNodeCompatibility("24.15.0", null), { code: "COMPAT_NODE_UNSUPPORTED" });
+
+  // MCP SDK 版本与契约失败路径。
+  assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "2.0.0" }), { code: "COMPAT_SDK_UNSUPPORTED" });
+  assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.11.9" }), { code: "COMPAT_SDK_UNSUPPORTED" });
+  assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.32.2", McpServerCtor: class {} }), { code: "COMPAT_SDK_CONTRACT" });
+  assert.throws(
+    () => assertMcpSdkCompatibility({
+      readSdkVersion: () => "1.32.2",
+      TransportCtor: class {
+        constructor() { throw new Error("boom"); }
+        handleRequest() { return undefined; }
+      }
+    }),
+    { code: "COMPAT_SDK_CONTRACT" }
+  );
+
+  // dsh 宿主契约与版本路径。
+  assert.throws(() => assertDshCompatibility({} as DshContext), { code: "COMPAT_DSH_CONTRACT" });
+  assert.throws(() => assertDshCompatibility(ctx, { readDshVersion: () => "0.1.4" }), { code: "COMPAT_DSH_UNSUPPORTED" });
+  const futureWarnings: string[] = [];
+  assert.doesNotThrow(() => assertDshCompatibility(ctx, { readDshVersion: () => "0.2.0", warn: msg => futureWarnings.push(msg) }));
+  assert.equal(futureWarnings.length, 1);
+  assert.match(futureWarnings[0], /0\.2\.0/);
+  assert.throws(() => assertDshCompatibility(ctx, { readDshVersion: () => "0.2.0", strict: true }), { code: "COMPAT_DSH_UNSUPPORTED" });
+
+  // HTTP Accept 规范化与 mcp-session-id 剥离（含大小写敏感校验：混合大小写须规范化为小写以适配 MCP SDK）。
+  const reqEmpty: { headers: { accept?: string; "mcp-session-id"?: string } } = { headers: { "mcp-session-id": "stale-id" } };
+  normalizeStatelessMcpHeaders(reqEmpty);
+  assert.equal(reqEmpty.headers["mcp-session-id"], undefined);
+  assert.equal(reqEmpty.headers.accept, "application/json, text/event-stream");
+
+  const reqWildcard: { headers: { accept?: string; "mcp-session-id"?: string } } = { headers: { accept: "*/*" } };
+  normalizeStatelessMcpHeaders(reqWildcard);
+  assert.equal(reqWildcard.headers.accept, "application/json, text/event-stream");
+
+  const reqMixedCase: { headers: { accept?: string; "mcp-session-id"?: string } } = { headers: { accept: "Application/JSON, Text/Event-Stream" } };
+  normalizeStatelessMcpHeaders(reqMixedCase);
+  assert.equal(reqMixedCase.headers.accept, "application/json, text/event-stream");
+
+  const reqValidLower: { headers: { accept?: string; "mcp-session-id"?: string } } = { headers: { accept: "application/json, text/event-stream;q=0.9" } };
+  normalizeStatelessMcpHeaders(reqValidLower);
+  assert.equal(reqValidLower.headers.accept, "application/json, text/event-stream;q=0.9");
+});
+
+test("mapDshToolError 结构化错误码优先映射且不泄露本机物理路径", () => {
+  const secretPath = "C:/Users/secret/private-project/file.ts";
+  const cases: Array<[string, string, RegExp]> = [
+    ["FS_NOT_FOUND", "FS_NOT_FOUND", /不存在/],
+    ["FS_EDIT_NOT_FOUND", "FS_EDIT_NOT_FOUND", /old_string/],
+    ["FS_AMBIGUOUS_EDIT", "FS_AMBIGUOUS_EDIT", /多处/],
+    ["FS_NOT_REGULAR_FILE", "FS_NOT_REGULAR_FILE", /普通文件/],
+    ["FS_NOT_TEXT", "FS_NOT_TEXT", /文本文件/],
+    ["FS_TOO_LARGE", "FS_TOO_LARGE", /大小上限/],
+    ["FS_PERMISSION_DENIED", "FS_PERMISSION_DENIED", /权限/],
+    ["FS_SANDBOX_DENIED", "FS_SANDBOX_DENIED", /沙盒/],
+    ["SEARCH_INVALID_PATTERN", "SEARCH_INVALID_PATTERN", /表达式/],
+    ["SEARCH_TIMEOUT_MS", "SEARCH_TIMEOUT_MS", /超时/],
+    ["TOOL_ABORTED", "TOOL_ABORTED", /超时或被取消/]
+  ];
+  for (const [inputCode, expectedCode, pattern] of cases) {
+    const mapped = mapDshToolError({ message: `failed on ${secretPath}`, info: { code: inputCode } });
+    assert.equal(mapped.code, expectedCode);
+    assert.match(mapped.message, pattern);
+    assert.equal(mapped.message.includes("secret"), false);
+  }
+
+  // dsh-tool-fs 复用 FS_NOT_FOUND 表示 offset 越界时，精准映射为 READ_OFFSET_OUT_OF_RANGE。
+  const rangeMapped = mapDshToolError({ message: "offset 5000 is out of range (total 120)", info: { code: "FS_NOT_FOUND" } });
+  assert.equal(rangeMapped.code, "READ_OFFSET_OUT_OF_RANGE");
+  assert.match(rangeMapped.message, /5000/);
+
+  // 无结构化 code 时的受限参数报错兜底。
+  assert.equal(mapDshToolError({ message: "limit must be less than or equal to 10000" }).code, "READ_LIMIT_EXCEEDED");
+  assert.equal(mapDshToolError({ message: "offset must be a positive integer" }).code, "ARGUMENT_INVALID");
+  assert.equal(mapDshToolError({ message: "old_string and new_string must differ" }).code, "ARGUMENT_INVALID");
+  const unknown = mapDshToolError({ message: `unexpected error at ${secretPath}` });
+  assert.equal(unknown.code, "DSH_TOOL_FAILED");
+  assert.equal(unknown.message.includes("secret"), false);
 });

@@ -81,8 +81,12 @@ export interface BridgeConfig {
   readonly isolation: Readonly<{ worktree_root: string; branch_prefix: string } & Partial<IsolationSettings>>;
   readonly oauth: Readonly<{
     allow_dynamic_registration: boolean;
+    lock_registration_after_bind: boolean;
+    unactivated_client_ttl_minutes: number;
     access_token_ttl_hours: number;
+    refresh_token_ttl_days: number;
     allowed_redirect_uris: readonly string[];
+    allowed_redirect_uri_patterns: readonly string[];
   }>;
   readonly env: Readonly<{
     authMode: "oauth" | "bearer";

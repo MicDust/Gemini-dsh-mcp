@@ -2,8 +2,17 @@
   host: "127.0.0.1"
   port: 8787
   public_base_url: ""
-allowed_workspaces: []
-  # 示例：- "C:/Projects/YourRepo"
+allowed_workspaces:
+  read_write:
+    # 注意：开启后允许命令执行；Windows WRITE_RESTRICTED 沙盒仅限制写入，不限制读取当前账户其他文件与联网。
+    enable_pwsh: false
+    paths: []
+    # 示例：- "C:/Projects/YourRepo"
+  read_only:
+    # 注意：即使在只读档开启 enable_pwsh，命令仍可读取当前 Windows 账户其他文件并联网。
+    enable_pwsh: false
+    paths: []
+    # 示例：- "C:/Documents"
 security:
   blocked_file_patterns:
     - "**/.env"
@@ -15,15 +24,20 @@ security:
     - "**/*secret*"
     - "**/.git/**"
   history_scope: "allowed_only"
-  # 任意命令可读取当前账户的其他文件并联网；只在理解该边界后开启。
-  enable_pwsh: false
 isolation:
   worktree_root: "%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"
   branch_prefix: "task/gemini-"
 oauth:
   allow_dynamic_registration: true
-  access_token_ttl_hours: 720
+  # 首次授权绑定完成后自动锁定新动态客户端注册；如需重绑可运行 npm run clients:revoke 或临时设为 false。
+  lock_registration_after_bind: true
+  unactivated_client_ttl_minutes: 15
+  access_token_ttl_hours: 4
+  refresh_token_ttl_days: 30
   # Google Gemini 自定义 MCP 动态回调（oauth-redirect*.googleusercontent.com/(r|a)/user_bound_custom-mcp-<hex>）已内置精确格式支持，无需手动粘贴个人后缀。
   allowed_redirect_uris:
     - "https://oauth-redirect.googleusercontent.com/r/gemini"
     - "https://vertexaisearch.cloud.google.com/oauth-redirect"
+  # 如 Google 未来调整动态回调格式，可在此显式配置（须为 ^https://.../...$ 安全正则，写 [] 可完全关闭正则匹配）：
+  # allowed_redirect_uri_patterns:
+  #   - "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"

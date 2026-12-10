@@ -56,6 +56,86 @@ export const descriptions: Record<ToolName, string> = {
   dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看或停止。",
   dsh_job: "查看仍在白名单内的本桥接任务或无任务命令后台进程与增量输出；即使目录已移出白名单，仍可停止本桥接所属后台进程。"
 };
+// 优先按 dsh 结构化错误码翻译为清晰中文建议，仅对无结构化码的参数校验报错做受限文本兜底；严禁透传原始含路径报错。
+export function mapDshToolError(error: { message: string; info?: { name?: string; code?: string } }): BridgeError {
+  const code = typeof error.info?.code === "string" ? error.info.code : "";
+  const message = error.message || "";
+
+  if (code) {
+    switch (code) {
+      case "FS_NOT_OBSERVED":
+      case "FS_STALE_VERSION":
+        return new BridgeError(code, `文件尚未在本任务读取或已发生变化（${code}）；请传当前 task_id 调用 dsh_inspect 读取最新内容后再修改。`);
+      case "FS_NOT_FOUND": {
+        // 实测 dsh-tool-fs 的 offset 越界复用了 FS_NOT_FOUND 码，在此细分以保留精准分页提示。
+        const rangeMatch = /^offset (\d+) is out of range/.exec(message);
+        if (rangeMatch) {
+          return new BridgeError("READ_OFFSET_OUT_OF_RANGE", `offset ${rangeMatch[1]} 超出文件总行数。`);
+        }
+        return new BridgeError("FS_NOT_FOUND", "目标文件或目录不存在，请先用 glob 或 grep 确认路径。");
+      }
+      case "READ_OFFSET_OUT_OF_RANGE": {
+        const rangeMatch = /^offset (\d+) is out of range/.exec(message);
+        return new BridgeError("READ_OFFSET_OUT_OF_RANGE", rangeMatch ? `offset ${rangeMatch[1]} 超出文件总行数。` : "offset 超出文件总行数。");
+      }
+      case "FS_EDIT_NOT_FOUND":
+      case "FS_EDIT_MISMATCH":
+        return new BridgeError(code, "未找到匹配的 old_string，请先用 dsh_inspect 读取最新内容并核对缩进与换行后重试。");
+      case "FS_AMBIGUOUS_EDIT":
+        return new BridgeError(code, "old_string 匹配到多处，请提供更长上下文或设 replace_all: true。");
+      case "FS_NOT_REGULAR_FILE":
+        return new BridgeError(code, "目标不是普通文件，请改用 glob 或确认路径。");
+      case "FS_NOT_DIRECTORY":
+        return new BridgeError(code, "目标不是目录，请检查工作区或子目录路径。");
+      case "FS_NOT_TEXT":
+        return new BridgeError(code, "目标文件不是可读取的文本文件（可能为二进制文件），已拒绝读取。");
+      case "FS_TOO_LARGE":
+        return new BridgeError(code, "目标文件或内容超出底层工具大小上限，请缩小读取范围或拆分修改。");
+      case "FS_PERMISSION_DENIED":
+        return new BridgeError(code, "本机文件系统拒绝访问该目标，请检查文件权限或是否被其他进程占用。");
+      case "FS_SANDBOX_DENIED":
+        return new BridgeError(code, "操作被底层沙盒拦截，请确认路径在允许范围内且符合只读/可写约束。");
+      case "FS_IO_ERROR":
+        return new BridgeError(code, "底层文件读写发生 I/O 错误，请检查磁盘状态或稍后重试。");
+      case "FS_ABORTED":
+      case "SEARCH_ABORTED":
+      case "TOOL_ABORTED":
+      case "TOOL_ABORTED_BEFORE_DISPATCH":
+        return new BridgeError(code, "底层工具执行超时或被取消，请缩小范围后重试。");
+      case "SEARCH_INVALID_PATTERN":
+        return new BridgeError(code, "检索表达式语法无效，请检查 pattern 或 include 写法后重试。");
+      case "SEARCH_TIMEOUT_MS":
+        return new BridgeError(code, "检索超时，请缩小目录范围或收紧匹配模式后重试。");
+      case "SEARCH_FAILED":
+        return new BridgeError(code, "底层检索执行失败，请检查目录是否存在以及表达式是否合法。");
+      case "UNSUPPORTED_SCHEMA":
+        return new BridgeError(code, "底层工具参数结构不受当前版本支持，请检查输入字段。");
+      default:
+        return new BridgeError(code, `底层工具执行失败（${code}），请检查路径、输入内容和沙盒权限。`);
+    }
+  }
+
+  const limitMatch = /^limit must be less than or equal to (\d+)/.exec(message);
+  if (limitMatch) {
+    return new BridgeError("READ_LIMIT_EXCEEDED", `read 的 limit 不能超过 ${limitMatch[1]} 行；省略 limit 即按上限读取，超出部分请用 offset 续读。`);
+  }
+  const positiveMatch = /^(offset|limit) must be a positive integer/.exec(message);
+  if (positiveMatch) {
+    return new BridgeError("ARGUMENT_INVALID", `${positiveMatch[1]} 必须是正整数。`);
+  }
+  const rangeMatch = /^offset (\d+) is out of range/.exec(message);
+  if (rangeMatch) {
+    return new BridgeError("READ_OFFSET_OUT_OF_RANGE", `offset ${rangeMatch[1]} 超出文件总行数。`);
+  }
+  if (/^old_string and new_string must differ/.test(message)) {
+    return new BridgeError("ARGUMENT_INVALID", "old_string 与 new_string 内容完全相同，无需修改。");
+  }
+  if (/^file_path must be a non-empty string/.test(message)) {
+    return new BridgeError("ARGUMENT_INVALID", "file_path 必须为非空字符串。");
+  }
+  return new BridgeError("DSH_TOOL_FAILED", "底层工具执行失败（DSH_TOOL_FAILED），请检查路径、输入内容和沙盒权限。");
+}
+
 export class ToolBridge {
   readonly history = new HistoryReader();
   private readonly audit: AuditLogger;
@@ -78,17 +158,7 @@ export class ToolBridge {
   private signal(timeoutMs: number): AbortSignal { return AbortSignal.any([this.shutdownController.signal, AbortSignal.timeout(timeoutMs)]); }
   private unwrap(result: DshToolResult): DshToolResult & { isError: false } {
     if (result.isError) {
-      const code = result.error.info?.code || "DSH_TOOL_FAILED";
-      if (code === "FS_NOT_OBSERVED" || code === "FS_STALE_VERSION") throw new BridgeError(code, `文件尚未在本任务读取或已发生变化（${code}）；请传当前 task_id 调用 dsh_inspect 读取最新内容后再修改。`);
-      // 只翻译参数类错误，其余错误不透传原文，以免泄露本机路径。
-      const message = result.error.message || "";
-      const limitMatch = /^limit must be less than or equal to (\d+)/.exec(message);
-      if (limitMatch) throw new BridgeError("READ_LIMIT_EXCEEDED", `read 的 limit 不能超过 ${limitMatch[1]} 行；省略 limit 即按上限读取，超出部分请用 offset 续读。`);
-      const positiveMatch = /^(offset|limit) must be a positive integer/.exec(message);
-      if (positiveMatch) throw new BridgeError("ARGUMENT_INVALID", `${positiveMatch[1]} 必须是正整数。`);
-      const rangeMatch = /^offset (\d+) is out of range/.exec(message);
-      if (rangeMatch) throw new BridgeError("READ_OFFSET_OUT_OF_RANGE", `offset ${rangeMatch[1]} 超出文件总行数。`);
-      throw new BridgeError(code, `底层工具执行失败（${code}），请检查路径、输入内容和沙盒权限。`);
+      throw mapDshToolError(result.error);
     }
     return result;
   }

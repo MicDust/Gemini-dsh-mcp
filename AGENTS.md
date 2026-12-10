@@ -11,7 +11,7 @@ title: AI Agent 自动化安装与避坑执行手册 (AGENTS.md)
 
 1. **严禁泄露本机密钥**：
    - **绝不**在对话回复、终端回显（`Write-Host` / `echo`）、日志或 Git 提交中打印 `.env` 内的 `ADMIN_APPROVAL_SECRET`、`OAUTH_CLIENT_SECRET`、`STATIC_BEARER_TOKEN`，以及 `data/tokens.json`、`data/clients.json` 内容。
-   - 检查 `.env` 是否配置完成时，只用正则检查键是否存在、长度是否为 64 位十六进制布尔值（`True/False`），绝不打印值本身。
+   - 检查 `.env` 是否配置完成时，只用正则检查键是否存在、长度是否为 64 位十六进制（仅输出布尔值 `True/False`），绝不打印值本身。
 2. **严禁触碰用户的日常 `dsh` 环境**：
    - 只允许操作独立的 `%USERPROFILE%\.dsh\profiles\gemini-bridge`，**严禁**修改或删除 `%USERPROFILE%\.dsh\profiles\desktop` 及 `%USERPROFILE%\.dsh\sessions` 下的历史文件。
 3. **严禁在 `.env` 中写入 `DSH_` 前缀变量**：
@@ -131,12 +131,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 - 命令由两档 enable_pwsh 控制：Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本及普通/无提交可写目录用可写沙盒；注意 Windows `WRITE_RESTRICTED` 仅限制写入、不限制读取当前账户其他文件与联网，且命令自行产生的文件改动不在编辑回滚备份范围内。`workspace_list` 统一显示实际沙盒与风险边界、未收尾任务的分支/快照/备份路径与恢复状态、剩余期限以及未索引遗留托管目录提示；配置改变不转换既有活跃任务模式。
 - 切回只读后已有任务仍可读取、审阅和收尾；移出白名单后暂停访问及自动回收，重新加入后收尾。配置错误时写入、命令与回收熔断；有运行中/停止中的后台作业或任务锁被占用时不回收。原地 discard 先全量零写入预检，有外部冲突须人工处理或 keep；keep 不创建 Git 提交，忽略 commit_message 并清理双备份。
 - 询问用户是否需要：
-  1. 将 `config.yaml` 中 `oauth.allow_dynamic_registration` 设为 `false`（锁死后续陌生客户端动态注册）；
+  1. 确认公网 OAuth 收口策略：默认已开启 `oauth.lock_registration_after_bind: true`（首次换票激活后自动拒绝新动态客户端注册，未激活记录 15 分钟自动清理，访问令牌 4 小时 + 刷新令牌 30 天滑动续期）。如需永久封死动态注册，可将 `oauth.allow_dynamic_registration` 设为 `false`；后续查看或吊销指定/全部客户端用 `npm run clients:list` / `npm run clients:revoke`（吊销全部已绑定客户端后自动恢复允许重新绑定）；
   2. 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\register_autostart.ps1` 注册无窗后台自启（默认 `-Mode OnGemini` 随 `Gemini.exe` 打开自动拉起桥接、退出 10 秒后自动回收整棵进程树，通过 `HKCU\...\Run` + `conhost.exe --headless` 实现无需管理员权限、不依赖 Win11 已弃用的 `.vbs`、登录零闪屏；也可传 `-Mode Always` 常驻，同时需确保 Tailscale 客户端自身保持登录运行）。
 
 ---
 
-## 三、十大真机联调避坑指南（排障与二开必读）
+## 三、十一大真机联调避坑指南（排障与二开必读）
 
 以下每一条均来自 Windows 11 + Gemini Desktop `app-1.24.1` + `dsh 0.1.5-rc.1` + Edge 真机全链路实测。**二次开发修改代码时，切勿误删以下任何一处兼容逻辑**：
 
@@ -159,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 6. **坑 6：Google 动态注册（DCR）每次生成带随机实例后缀的 6 条回调地址**
    - **现象**：每次点击“创建自定义应用”，Google 云端在 `POST /oauth/register` 会注册形如 `https://oauth-redirect(-sandbox|-test).googleusercontent.com/(r|a)/user_bound_custom-mcp-<24位hex>` 的 6 条精确地址。
-   - **机制**：`scripts/oauth_core.mjs` 的 `redirectAllowed` 已精确内置该无端口/无通配符官方正则，同时在授权与换票时双重校验 `client.redirect_uris.includes(...)`，因此用户无需跑探针手动抄回调地址，且将 `allow_dynamic_registration` 设为 `false` 后已绑定客户端依然正常续期。
+   - **机制**：`scripts/oauth_core.mjs` 的 `redirectAllowed` 已通过 `DEFAULT_REDIRECT_URI_PATTERNS` 精确内置该无端口/无通配符官方正则，并支持通过 `config.yaml` 的 `oauth.allowed_redirect_uri_patterns` 调整（或设 `[]` 关闭正则），同时在授权与换票时双重校验 `client.redirect_uris.includes(...)`；首次完成授权换票后 `lock_registration_after_bind` 会自动收紧新 DCR 注册，且不影响已绑定客户端持续通过 `refresh_token` 续期。
 
 7. **坑 7：浏览器提交授权表单发送 `Origin: null` 触发 `403 请求来源不被允许`**
    - **现象**：早期设置 `Referrer-Policy: no-referrer` 或浏览器隐私重定向保护时，提交同源 `POST /oauth/authorize` 表单会带 `Origin: null`。
@@ -179,4 +179,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 11. **坑 11：`dsh` 自带 `read` 默认上限 2000 行 / 50KB 导致超限报 `DSH_TOOL_FAILED`**
     - **现象**：调用 `dsh_inspect` 的 `read` 时，若传入 `limit > 2000` 或文件较大，底层 `@deepseek-ai/dsh-tool-fs` 直接抛 `limit must be less than or equal to 2000`，默认单次也最多返回 50KB 原始字节（`readMaxBytes`），未到达桥接层 96KB 上限就提前截断或报错。
-    - **机制**：已在 `config/bridge.patch.yml` 为 `tool-fs` 配置 `readLimit: 10000` 与 `readMaxBytes: 81920`（80KB，加上行号前缀后不超过 96KB 桥接上限），并在 `ToolBridge.unwrap` 中将参数校验错误翻译为明确的中文提示（如 `READ_LIMIT_EXCEEDED`、`READ_OFFSET_OUT_OF_RANGE`）。二次开发时**切勿删除** `bridge.patch.yml` 中的 `tool-fs` 配置段。
+    - **机制**：已在 `config/bridge.patch.yml` 为 `tool-fs` 配置 `readLimit: 10000` 与 `readMaxBytes: 81920`（80KB，加上行号前缀后不超过 96KB 桥接上限），并在 `src/tool_bridge.ts` 的 `mapDshToolError` 中优先按结构化错误码翻译、并对无码参数校验错误做清晰中文兜底（如 `READ_LIMIT_EXCEEDED`、`READ_OFFSET_OUT_OF_RANGE`）。二次开发时**切勿删除** `bridge.patch.yml` 中的 `tool-fs` 配置段。

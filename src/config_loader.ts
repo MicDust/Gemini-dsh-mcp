@@ -6,6 +6,7 @@ import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig, IsolationSettings, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
+import { DEFAULT_REDIRECT_URI_PATTERNS, validateRedirectPattern } from "../scripts/oauth_core.mjs";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const REQUIRED_BLOCKS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pfx", "**/.credentials.yaml", "**/*secret*", "**/.git/**"];
@@ -30,7 +31,15 @@ const schema = z.object({
     max_backup_total_mb: z.number().int().min(1).max(65536).optional(),
     max_git_snapshots_per_repo: z.number().int().min(1).max(100).optional()
   }).strict(),
-  oauth: z.object({ allow_dynamic_registration: z.boolean(), access_token_ttl_hours: z.number().positive().max(8760), allowed_redirect_uris: z.array(z.string().url()) })
+  oauth: z.object({
+    allow_dynamic_registration: z.boolean().default(true),
+    lock_registration_after_bind: z.boolean().default(true),
+    unactivated_client_ttl_minutes: z.number().int().min(1).max(1440).default(15),
+    access_token_ttl_hours: z.number().positive().max(8760).default(4),
+    refresh_token_ttl_days: z.number().int().min(1).max(365).default(30),
+    allowed_redirect_uris: z.array(z.string().url()).default([]),
+    allowed_redirect_uri_patterns: z.array(z.string().min(1).max(512)).optional()
+  }).strict()
 }).strict();
 export function parseEnv(text: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -270,6 +279,15 @@ export class ConfigLoader {
         const url = new URL(uri);
         if (url.protocol !== "https:" || url.hash || url.username || url.password || uri.includes("*")) throw new BridgeError("REDIRECT_INVALID", "回调地址必须是无通配符、无片段、无凭据的精确 HTTPS 地址。");
       }
+      const redirectPatterns = raw.oauth.allowed_redirect_uri_patterns ?? [...DEFAULT_REDIRECT_URI_PATTERNS];
+      for (const pattern of redirectPatterns) {
+        try {
+          validateRedirectPattern(pattern);
+        } catch (error) {
+          throw new BridgeError("REDIRECT_PATTERN_INVALID", error instanceof Error ? error.message : "回调地址正则配置不合法。");
+        }
+      }
+      const longAccessTtl = raw.oauth.access_token_ttl_hours > 24;
       const tierPwsh: PwshAccess = Object.freeze({ read_write: rwGroup.enablePwsh, read_only: roGroup.enablePwsh });
       const enabled = raw.skills?.enabled ?? true, workspace_skills = raw.skills?.workspace_skills ?? true;
       const userDir = expandPath(raw.skills?.user_dir ?? "~/.agents/skills");
@@ -284,7 +302,15 @@ export class ConfigLoader {
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
         security: Object.freeze({ blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]), history_scope: raw.security.history_scope, enable_pwsh: Boolean(tierPwsh.read_write || tierPwsh.read_only) }),
         isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot, worktree_workspaces: Object.freeze(worktreeWorkspaces) }),
-        oauth: Object.freeze({ ...raw.oauth, allowed_redirect_uris: Object.freeze(raw.oauth.allowed_redirect_uris) }),
+        oauth: Object.freeze({
+          allow_dynamic_registration: raw.oauth.allow_dynamic_registration,
+          lock_registration_after_bind: raw.oauth.lock_registration_after_bind,
+          unactivated_client_ttl_minutes: raw.oauth.unactivated_client_ttl_minutes,
+          access_token_ttl_hours: raw.oauth.access_token_ttl_hours,
+          refresh_token_ttl_days: raw.oauth.refresh_token_ttl_days,
+          allowed_redirect_uris: Object.freeze([...raw.oauth.allowed_redirect_uris]),
+          allowed_redirect_uri_patterns: Object.freeze([...redirectPatterns])
+        }),
         env: Object.freeze({ authMode: mode, adminSecret: env.ADMIN_APPROVAL_SECRET, clientId: env.OAUTH_CLIENT_ID, clientSecret: env.OAUTH_CLIENT_SECRET, staticToken: env.STATIC_BEARER_TOKEN, dshHome: expandPath(env.SESSIONS_HOME || process.env.DSH_HOME || path.join(process.env.USERPROFILE ?? os.homedir(), ".dsh")) })
       };
       this.snapshot = Object.freeze(snapshot); this.signature = signature;
@@ -292,6 +318,7 @@ export class ConfigLoader {
       if (legacy) this.warn("allowed_workspaces 旧数组格式已按只读加载；请迁移到 read_write / read_only 两档配置。");
       if (overlap) this.warn("同一物理工作区同时出现在两档配置中，已按只读优先移出 read_write。");
       if (redundantGlobalPwsh) this.warn("已按 allowed_workspaces 各档 enable_pwsh 生效；建议移除旧的 security.enable_pwsh。");
+      if (longAccessTtl) this.warn("oauth.access_token_ttl_hours 超过 24 小时，建议缩短至 1~24 小时以降低令牌泄露窗口；已绑定客户端可通过 refresh_token 自动续期。");
       return this.snapshot;
     } catch (error) {
       this.loadError = redact(error instanceof BridgeError ? error.message : "文件不可读或配置格式不合法");

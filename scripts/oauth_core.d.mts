@@ -1,4 +1,6 @@
-﻿export interface OAuthSettings {
+﻿export const DEFAULT_REDIRECT_URI_PATTERNS: readonly string[];
+export function validateRedirectPattern(pattern: string): RegExp;
+export interface OAuthSettings {
   baseUrl: string;
   adminSecret: string;
   clientId: string;
@@ -6,6 +8,10 @@
   allowedRedirectUris: readonly string[];
   allowDynamicRegistration: boolean;
   accessTokenTtlHours: number;
+  lockRegistrationAfterBind?: boolean;
+  unactivatedClientTtlMinutes?: number;
+  refreshTokenTtlDays?: number;
+  allowedRedirectUriPatterns?: readonly string[];
 }
 export interface HttpInput { method: string; url: string; headers: Record<string, string>; body?: Record<string, unknown> }
 export interface HttpOutput { status: number; headers: Record<string, string>; body: string }
@@ -29,6 +35,7 @@ export class OAuthCore {
   constructor(options: OAuthOptions);
   readonly failureCount: number;
   readonly tokenFile: string;
+  readonly clientFile: string;
   handle(request: HttpInput): Promise<HttpOutput>;
   authorizeBearer(authorization: string | undefined): boolean;
   dispose(): void;

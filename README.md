@@ -5,6 +5,14 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 
 让官方 **Google Gemini Desktop**（使用网页端 Gemini 订阅额度充当唯一思考大脑）通过 **OAuth 2.1 + Tailscale Funnel 免费 HTTPS** 驱动本机 **DeepSeek Harness (`dsh`)** 文件工具与历史检索。工作区分为“可读可改”和“只读不改”：默认原地修改立即生效，同工作区自动复用任务、无需显式收尾；逐文件备份支持撤销，Git 另存编辑前私有快照。需要隔离时可配置外部 Worktree。**0 DeepSeek Token 消耗，无需配置大模型 API Key**。
 
+## 重要数据边界与隐私提示
+
+> [!WARNING]
+> **被读取的本地数据会发送到 Google 云端**：本桥接以 Google 云端 Gemini 作为唯一思考大脑，通过 `dsh_inspect`、`dsh_codegraph`、`dsh_skill`、`dsh_review`、`dsh_history` 读取的本地文件内容、代码片段、技能正文与历史对话都会经 HTTPS 发送至 Google 服务器处理。
+>
+> 1. 敏感文件名黑名单（`.env`、`*.key` 等）与输出脱敏正则仅是防误漏护栏，**请勿将存放商业机密或未规范存放密钥的目录加入 `config.yaml` 白名单**。
+> 2. 若开启 `enable_pwsh`，Windows `WRITE_RESTRICTED` 沙盒**仅限制写入，不限制读取当前 Windows 账户的其他文件并联网**；在不可信仓库中还存在恶意提示注入诱导读取并外传文件的风险，请仅在完全信任的工作区按需开启。
+
 ---
 
 ## 一键交给 AI Agent 自动安装（推荐）
@@ -12,7 +20,7 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 下载或 `git clone` 本仓库后，在项目根目录打开你常用的编程 Agent（**Claude Code / Codex / Antigravity / Cursor / Windsurf** 等），直接复制发送下面这段话即可由 Agent 全自动完成环境检查、编译测试、零额度环境初始化、隧道配置与证书预热（仅在需要你登录账号和粘贴本机审批密钥时停下请你点选）：
 
 ```text
-请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
+请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十一大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
 ```
 
 > Agent 专用执行规范与完整排障细节见 **[AGENTS.md](./AGENTS.md)**。
@@ -28,7 +36,7 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 - **可选 Git Worktree 隔离**：`git_mode: worktree` 或 `worktree_workspaces` 为有提交的 Git 根目录开启外部隔离副本，固定真实 `gitdir` 并禁用钩子等执行入口。此模式仍须显式收尾：`keep` 生成快照分支但不合并，`discard` 清理副本与分支。
 - **敏感路径与凭据双端拦截**：硬性禁入磁盘根目录、用户主目录、`~/.dsh`、`~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini` 与桥接自身目录；入参与搜索结果过滤 `.env`、`*.pem`、`*.key`、`.credentials.yaml`、`*secret*`、`.git/**`，审计仅记录元数据与耗时。仓库默认提交的 `config.yaml` 保持空白名单与命令关闭；部署前请在本机按实际授权填写。
 - **全版本多帧 Zstd 历史只读检索**：原生支持逐帧解码 `~/.dsh/sessions` 下的多帧 `.jsonl.zstd` 与 `.jsonl`（`v0~v4+` 自动取最高版本去重、容忍尾部未刷盘残缺帧），自动折叠长思考过程并对密钥令牌做 `[REDACTED]` 脱敏。
-- **针对 Google 云端实测调优的 OAuth 2.1 网关**：内置 RFC 9728 资源发现、RFC 8414 授权服务发现、RFC 7591 动态客户端注册（DCR）、PKCE `S256`、刷新令牌单次轮换、磁盘仅存 SHA-256 哈希、全局审批互斥与指数退避防爆破；已原生兼容 Google Gemini 动态回调地址格式、`client_secret_post/basic` 混合换票及 Edge 隐私防跟踪策略。
+- **针对 Google 云端实测调优的 OAuth 2.1 网关**：内置 RFC 9728 资源发现、RFC 8414 授权服务发现、RFC 7591 动态客户端注册（DCR）、PKCE `S256`、默认 **4 小时访问令牌 + 30 天滑动刷新令牌单次轮换**、**首次绑定完成后自动收紧新客户端注册**、**15 分钟自动清理过期未激活客户端**、可配置安全白名单回调正则、磁盘仅存 SHA-256 哈希、全局审批互斥与指数退避防爆破；启动时自动校验 Node.js / `@modelcontextprotocol/sdk` / `dsh` 版本与接口契约，已原生兼容 Google Gemini 动态回调地址格式、`client_secret_post/basic` 混合换票及 Edge 隐私防跟踪策略。
 
 ---
 
@@ -185,6 +193,7 @@ isolation:
 | 基础桥接与真机全链路联调 | `gemini-dsh-bridge 0.1.0` / Windows 11 64-bit / Node.js `v24.15.0` / `dsh 0.1.5-rc.1` / Gemini Desktop `1.24.1` | 真实 Tailscale Funnel + OAuth 2.1 绑定 + Gemini Desktop 实测 | 历史联调已通过（见 [AGENTS.md](./AGENTS.md) 避坑记录） |
 | 两档权限、原地直改+私有快照、双模式 `delete`、本地 `.agents/skills` | 当前工作区源码与 `tests/bridge.test.ts` | TypeScript 编译 + 离线自动化测试（含真实 Windows Git、模拟 `dsh` 上下文） | 2026-12-10 本机 `npm run build` 与 `npm test` 通过（112 项：111 通过、0 失败、1 项非管理员无文件软链跳过） |
 | 统一恢复视图与命令边界提示 | `workspace_list` 恢复状态/备份路径/未索引目录与 `pwsh_boundary` | TypeScript 编译 + 离线自动化测试 + 静态审查 | 2026-12-10 离线测试已通过；真实 Windows ACL 写入拦截与 Gemini Desktop 端到端联调待部署机实测确认 |
+| 公网安全默认收紧、客户端管理脚本与依赖兼容保险丝 | OAuth 4h/30d TTL、首次绑定锁定 DCR、`manage_clients`、`compat_check`、`mapDshToolError` 与文档对齐 | TypeScript 编译 + 离线自动化测试 + 独立代码审查 | 2026-12-10 本机 `npm run build` 与 `npm test` 已通过（118 项：117 通过、0 失败、1 项非管理员无文件软链跳过）；真机 Gemini Desktop 端到端联调待部署机试用确认 |
 
 ### 原地备份模式的已知限制
 
@@ -200,8 +209,28 @@ isolation:
 - 命令沙盒选择由自动测试覆盖，Windows ACL 的真实写入限制及 Gemini Desktop 联调仍须在实际部署环境验证；无 Git 工作区内嵌仓库的命令边界不由逐文件备份保障。
 
 ### 绑定完成后的安全收口与日常脚本
-- **锁死新客户端动态注册**：首次绑定稳定后，可将 `config.yaml` 中 `oauth.allow_dynamic_registration` 改为 `false` 保存（已绑定的 Gemini 客户端刷新令牌不受影响）。
-- **一键吊销全部已签发令牌**：
+- **自动收紧新客户端动态注册与重新绑定**：
+  - 默认已启用 `oauth.lock_registration_after_bind: true`：首次在 Gemini Desktop 完成授权换票后，桥接会自动拒绝陌生人发起的新动态注册，未完成授权的临时注册也会在 `15` 分钟后自动清理，同时已绑定的客户端可继续通过 `refresh_token` 无感续期（访问令牌默认 4 小时、刷新令牌 30 天滑动延顺）。
+  - 如需永久封死动态注册，可将 `config.yaml` 中 `oauth.allow_dynamic_registration` 改为 `false` 保存（不影响已绑定客户端续期）。
+  - 如需重新绑定或新增客户端，先吊销旧客户端（吊销全部已绑定客户端后 DCR 自动恢复开放），或临时将 `oauth.lock_registration_after_bind` 设为 `false` 保存，绑定完成后再改回 `true`。
+- **查看、清理过期未激活记录与吊销客户端（推荐，支持精准吊销且热生效）**：
+  ```powershell
+  # 查看已绑定 / 待激活 / 旧版动态客户端状态与有效令牌数（不输出任何密钥或哈希）
+  npm run clients:list
+
+  # 立即清理超过 15 分钟未完成授权的临时客户端记录
+  npm run clients:prune
+
+  # 精准吊销指定客户端及其全部令牌（立即生效，无需重启桥接）
+  npm run clients:revoke -- --client-id <client_id>
+
+  # 吊销全部动态客户端与令牌，并自动恢复允许重新绑定
+  npm run clients:revoke -- --all
+
+  # 亦可使用等价 PowerShell 包装脚本
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage_clients.ps1 list
+  ```
+- **一键仅清空全部已签发令牌（保留客户端注册记录）**：
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\revoke_tokens.ps1
   ```

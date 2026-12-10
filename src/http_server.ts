@@ -8,6 +8,7 @@ import type { OAuthCore } from "../scripts/oauth_core.mjs";
 import { bearerExposureDenied, createOAuth, requestOriginAllowed } from "./oauth.js";
 import type { HttpInput, HttpOutput } from "./oauth.js";
 import { ToolBridge, descriptions, toolShapes } from "./tool_bridge.js";
+import { assertMcpSdkCompatibility, assertNodeCompatibility } from "./compat_check.js";
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpOutput => ({ status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }, body: JSON.stringify(body) });
 export class HttpGateway {
@@ -66,7 +67,23 @@ export function memoryMcpDispatch(bridge: ToolBridge, body: Record<string, unkno
   }
   return Promise.resolve(json(200, { jsonrpc: "2.0", id, result: {} }));
 }
+// 无状态请求不依赖历史会话标识；@modelcontextprotocol/sdk@1.32.2 对 Accept 头执行大小写敏感校验，此处统一将缺失、*/* 或非小写双值的 Accept 规范化（对应 AGENTS.md 坑 10）。
+export function normalizeStatelessMcpHeaders(request: {
+  headers: {
+    accept?: string | string[] | undefined;
+    "mcp-session-id"?: string | string[] | undefined;
+  };
+}): void {
+  delete request.headers["mcp-session-id"];
+  const rawAccept = request.headers.accept;
+  const accept = Array.isArray(rawAccept) ? rawAccept.join(",") : String(rawAccept || "");
+  if (!accept || accept.includes("*/*") || !accept.includes("application/json") || !accept.includes("text/event-stream")) {
+    request.headers.accept = "application/json, text/event-stream";
+  }
+}
 export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBridge): Promise<{ server: http.Server; close(): Promise<void> }> {
+  assertNodeCompatibility();
+  assertMcpSdkCompatibility();
   const initial = getConfig();
   if (!["127.0.0.1", "::1"].includes(initial.server.host)) throw new Error("服务仅允许绑定本机回环地址。");
   if (initial.env.authMode === "oauth" && !initial.server.public_base_url) throw new Error("OAuth 模式必须配置 PUBLIC_BASE_URL 后再启动正式服务。");
@@ -105,13 +122,11 @@ export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBri
               });
             }
             await mcp.connect(transport);
-            // 无状态请求不依赖任何历史会话标识，且在 JSON 响应模式下兼容仅声明 Accept: application/json 或 */* 的云端客户端。
-            delete request.headers["mcp-session-id"];
-            const accept = request.headers.accept || "";
-            if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
-              request.headers.accept = "application/json, text/event-stream";
-            }
+            normalizeStatelessMcpHeaders(request);
             await transport.handleRequest(request, response, body);
+            if (response.statusCode === 406) {
+              console.warn("MCP 无状态请求返回 406 Not Acceptable；请检查 @modelcontextprotocol/sdk 版本升级或请求 Accept 头兼容性。");
+            }
             // SDK 分发回调后即返回；必须等真正的响应完成后才能释放传输。
             if (!response.writableFinished && !response.destroyed) await responseDone;
           } finally {

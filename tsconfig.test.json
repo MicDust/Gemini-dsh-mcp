@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": ".", "outDir": "./dist-test", "allowJs": true, "declaration": false },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/oauth_core.mjs"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/oauth_core.mjs", "scripts/manage_clients.mjs"]
 }
