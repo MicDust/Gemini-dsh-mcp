@@ -1,6 +1,7 @@
 {
   "name": "gemini-dsh-bridge",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Zero-LLM local DeepSeek Harness (dsh) MCP bridge for Google Gemini Desktop over Tailscale Funnel HTTPS + OAuth 2.1",
   "type": "module",
   "engines": { "node": ">=24.0.0" },
