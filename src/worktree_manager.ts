@@ -1,12 +1,13 @@
 ﻿import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { AgentHandle, BridgeConfig, DshContext, SandboxMode } from "./types.js";
-import { assertFileAllowed, assertStoreRoot, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
+import { assertFileAllowed, assertStoreRoot, isolationSettings, useWorktree, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, KeyedQueue, paginate } from "./common.js";
 import { assertBackupBinding, finishInPlaceTask, initBackupStore, reconcilePending, reviewInPlaceTask } from "./in_place_backup.js";
 import { deletePlannedNodes, prepareDelete, type DeleteResult } from "./safe_delete.js";
+import { assertRepoMatchesTask, GitSnapshot, type SnapshotPort } from "./git_snapshot.js";
+import { runFileProcess } from "./process_runner.js";
 
 export function executeWorktreeDelete(task: WorktreeTask, config: BridgeConfig, filePath: string, recursive: boolean): DeleteResult {
   return deletePlannedNodes(prepareDelete(task, config, filePath, recursive));
@@ -17,6 +18,7 @@ export interface TaskBase {
   workspace: string;
   label: string;
   createdAt: number;
+  lastActiveAt?: number;
   state: "active" | "kept" | "discarded";
   cleanupAction?: "keep" | "discard";
 }
@@ -34,9 +36,11 @@ export interface InPlaceTask extends TaskBase {
   mode: "in-place";
   storeRoot: string;
   backupDir: string;
+  git?: { toplevel: string; commonDir: string; pathspec: string };
+  snap?: { ref: string; commit: string; head: string; takenAt: number; files: number; skipped: number };
 }
 export type TaskRecord = WorktreeTask | InPlaceTask;
-export type ActiveTask = TaskRecord & { handle?: AgentHandle };
+export type ActiveTask = TaskRecord & { handle?: AgentHandle; handlePromise?: Promise<AgentHandle>; notice?: string; lastPersistedAt?: number };
 export interface CommandAgentEntry {
   id: string;
   workspace: string;
@@ -46,21 +50,18 @@ export interface CommandAgentEntry {
 }
 const gitBinary = process.platform === "win32" ? "git.exe" : "git";
 const safeOptions = ["-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "diff.external="];
-export function gitExecRaw(args: readonly string[], cwd?: string): Promise<{ exitCode: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
+export function gitExecRaw(args: readonly string[], cwd?: string, options: { env?: NodeJS.ProcessEnv; input?: string | Buffer; timeoutMs?: number } = {}): Promise<{ exitCode: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
-  return new Promise(resolve => {
-    execFile(gitBinary, [...safeOptions, ...args], { cwd, env: { ...env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" }, encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      const errno: NodeJS.ErrnoException | undefined = error ? Object.assign(new Error(error.message), { code: error.code === undefined ? undefined : String(error.code) }) : undefined;
-      resolve({ exitCode: error ? typeof error.code === "number" ? error.code : null : 0, stdout, stderr, ...(errno ? { error: errno } : {}) });
-    });
-  });
+  return runFileProcess(gitBinary, [...safeOptions, ...args], { ...options, cwd, env: { ...env, ...options.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" } });
 }
 export async function gitExec(args: readonly string[], cwd?: string): Promise<string> {
   const result = await gitExecRaw(args, cwd);
   if (result.exitCode !== 0) throw new BridgeError("GIT_FAILED", `Git 操作失败，请检查仓库状态、身份配置、目录权限与超时（退出状态：${String(result.exitCode ?? "未知")}）。`);
   return result.stdout;
 }
-export async function probeGit(dir: string): Promise<{ kind: "none" | "unborn" | "root" | "inside" | "unknown"; toplevel?: string; commonDir?: string; head?: string }> {
+export async function probeGit(dir: string, timeoutMs = 30_000): Promise<{ kind: "none" | "unborn" | "root" | "inside" | "unknown"; toplevel?: string; commonDir?: string; head?: string }> {
+  const deadline = Date.now() + timeoutMs;
+  const run = (args: string[]) => gitExecRaw(args, undefined, { timeoutMs: Math.max(1, deadline - Date.now()) });
   const realDir = fs.realpathSync.native(dir);
   let current = realDir;
   while (!fs.existsSync(path.join(current, ".git"))) {
@@ -68,19 +69,18 @@ export async function probeGit(dir: string): Promise<{ kind: "none" | "unborn" |
     if (parent === current) return { kind: "none" };
     current = parent;
   }
-  const top = await gitExecRaw(["-C", realDir, "rev-parse", "--show-toplevel"]);
+  const top = await run(["-C", realDir, "rev-parse", "--show-toplevel"]);
   if (top.exitCode !== 0 || !top.stdout.trim()) return { kind: "unknown" };
   try {
     const toplevel = fs.realpathSync.native(top.stdout.trim());
     const atRoot = normalizedPath(toplevel) === normalizedPath(realDir);
-    const head = await gitExecRaw(["-C", realDir, "rev-parse", "--verify", "HEAD"]);
+    const head = await run(["-C", realDir, "rev-parse", "--verify", "HEAD"]);
     if (head.exitCode === 0 && /^[a-f0-9]{40,64}$/i.test(head.stdout.trim())) {
-      if (!atRoot) return { kind: "inside", toplevel, head: head.stdout.trim() };
-      const common = await gitExecRaw(["-C", realDir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+      const common = await run(["-C", realDir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
       if (common.exitCode !== 0 || !common.stdout.trim()) return { kind: "unknown" };
-      return { kind: "root", toplevel, commonDir: fs.realpathSync.native(common.stdout.trim()), head: head.stdout.trim() };
+      return { kind: atRoot ? "root" : "inside", toplevel, commonDir: fs.realpathSync.native(common.stdout.trim()), head: head.stdout.trim() };
     }
-    const all = await gitExecRaw(["-C", realDir, "rev-list", "-n", "1", "--all"]);
+    const all = await run(["-C", realDir, "rev-list", "-n", "1", "--all"]);
     if (all.exitCode !== 0) return { kind: "unknown" };
     return all.stdout.trim() ? { kind: atRoot ? "unknown" : "inside", toplevel } : { kind: "unborn", toplevel };
   } catch { return { kind: "unknown" }; }
@@ -119,8 +119,26 @@ export class WorktreeManager {
   private readonly tasks = new Map<string, ActiveTask>();
   private readonly commandAgents = new Map<string, CommandAgentEntry>();
   private readonly poolLock = new KeyedQueue();
-  constructor(private readonly ctx: DshContext, private readonly indexPath: string) {}
-  list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, ...record }) => ({ ...record })); }
+  private indexReady = true;
+  constructor(private readonly ctx: DshContext, private readonly indexPath: string, private readonly snapshots: SnapshotPort = new GitSnapshot()) {}
+  list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, handlePromise: _promise, notice: _notice, lastPersistedAt: _persisted, ...record }) => ({ ...record })); }
+  reusable(root: string): (ActiveTask & InPlaceTask) | undefined {
+    return [...this.tasks.values()].find((task): task is ActiveTask & InPlaceTask => task.state === "active" && task.mode === "in-place" && normalizedPath(task.workspace) === normalizedPath(root));
+  }
+  hasLiveJobs(workspace: string): boolean {
+    return this.activeJobSources().filter(source => isWithin(workspace, source.workspace) || isWithin(source.workspace, workspace)).some(source => this.ctx.jobs.list(source.handle.agent).some(job => job.status === "running" || job.status === "stopping"));
+  }
+  touch(task: ActiveTask, now = Date.now()): void {
+    task.lastActiveAt = now;
+    if (now - (task.lastPersistedAt ?? 0) >= 60_000) { this.persist(); task.lastPersistedAt = now; }
+  }
+  async acquire(config: BridgeConfig, root: string, label?: string): Promise<ActiveTask> {
+    const task = this.reusable(root);
+    if (!task) return this.create(config, root, label);
+    if (task.cleanupAction) throw new BridgeError("TASK_CONFLICT", `任务正在收尾（task_id: ${task.id}），请完成相同的收尾操作后重试。`);
+    this.get(task.id, config); requireWritable(config, root); this.touch(task);
+    return task;
+  }
   activeHandles(): Array<{ task: TaskRecord; handle: AgentHandle }> {
     return [...this.tasks.values()].flatMap(task => task.state === "active" && task.handle ? [{ task, handle: task.handle }] : []);
   }
@@ -157,17 +175,21 @@ export class WorktreeManager {
   }
   private persist(): void { atomicJson(this.indexPath, this.list()); }
   async recover(config: BridgeConfig): Promise<void> {
+    this.indexReady = false;
     if (!fs.existsSync(this.indexPath)) {
       if (fs.existsSync(config.isolation.worktree_root) && fs.readdirSync(config.isolation.worktree_root).some(name => /^(task|inplace)-/.test(name))) console.warn("发现无索引的托管目录；未擅自接管或删除，请在本机检查。");
-      return;
+      this.indexReady = true; return;
     }
-    const raw: unknown = JSON.parse(fs.readFileSync(this.indexPath, "utf8").replace(/^\uFEFF/, ""));
+    let raw: unknown;
+    try { raw = JSON.parse(fs.readFileSync(this.indexPath, "utf8").replace(/^\uFEFF/, "")); }
+    catch { throw new BridgeError("TASK_INDEX_INVALID", "任务索引无法读取或格式损坏，禁止自动清理目录。"); }
     if (!Array.isArray(raw)) throw new BridgeError("TASK_INDEX_INVALID", "任务索引格式损坏，禁止自动清理目录。");
     const directories = fs.existsSync(config.isolation.worktree_root) ? new Set(fs.readdirSync(config.isolation.worktree_root).filter(name => /^(task|inplace)-[a-f0-9-]+$/.test(name))) : new Set<string>();
     for (const value of raw) {
       if (!value || typeof value !== "object") throw new BridgeError("TASK_INDEX_INVALID", "任务索引包含无效记录。");
       const record = { ...value, mode: "mode" in value ? value.mode : "worktree" } as TaskRecord;
-      if (typeof record.id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(record.id) || !["active", "kept", "discarded"].includes(record.state) || !["worktree", "in-place"].includes(record.mode) || typeof record.workspace !== "string" || !path.isAbsolute(record.workspace) || typeof record.label !== "string" || !Number.isFinite(record.createdAt) || record.cleanupAction !== undefined && !["keep", "discard"].includes(record.cleanupAction)) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效标识、模式、目录或状态。");
+      if (typeof record.id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(record.id) || !["active", "kept", "discarded"].includes(record.state) || !["worktree", "in-place"].includes(record.mode) || typeof record.workspace !== "string" || !path.isAbsolute(record.workspace) || typeof record.label !== "string" || !Number.isFinite(record.createdAt) || record.lastActiveAt !== undefined && !Number.isFinite(record.lastActiveAt) || record.cleanupAction !== undefined && !["keep", "discard"].includes(record.cleanupAction)) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效标识、模式、目录或状态。");
+      if (record.mode === "in-place") this.validateSnapshotRecord(record, config);
       if (record.mode === "worktree" && !/^[a-f0-9]{40,64}$/.test(record.initialCommit ?? "")) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效初始提交。");
       const managedPaths = record.mode === "worktree" ? [record.worktreeDir, record.worktreeRoot, record.mainGitCommonDir, record.realWorktreeGitDir] : [record.storeRoot, record.backupDir];
       if (managedPaths.some(item => typeof item !== "string" || !path.isAbsolute(item)) || record.mode === "worktree" && (typeof record.branch !== "string" || record.snapshotCommit !== undefined && !/^[a-f0-9]{40,64}$/.test(record.snapshotCommit))) throw new BridgeError("TASK_INDEX_INVALID", "任务索引中的托管路径、分支或提交格式无效。");
@@ -178,6 +200,8 @@ export class WorktreeManager {
       const allowed = config.allowed_workspaces.some(root => isWithin(root, record.workspace));
       if (record.mode === "in-place") {
         assertBackupBinding(record, config);
+        if (record.git) await assertRepoMatchesTask(record, record.workspace);
+        if (record.snap && !await this.snapshots.verify(record)) { delete record.snap; console.warn("任务私有快照引用缺失或改变，已降级为逐文件备份。"); }
         if (fs.existsSync(path.join(record.backupDir, "manifest.json"))) reconcilePending(record, config);
         this.tasks.set(record.id, { ...record });
         continue;
@@ -199,6 +223,12 @@ export class WorktreeManager {
     }
     const tracked = new Set(this.list().filter(task => task.state === "active").map(task => path.basename(task.mode === "worktree" ? task.worktreeDir : task.backupDir)));
     if ([...directories].some(name => !tracked.has(name))) console.warn("发现无索引的托管目录；未擅自删除，请在本机检查遗留任务。");
+    this.indexReady = true; this.persist();
+  }
+  private validateSnapshotRecord(task: InPlaceTask, config: BridgeConfig): void {
+    const git = task.git, snap = task.snap, hash = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+    if (git !== undefined && (!git || typeof git !== "object" || typeof git.toplevel !== "string" || !path.isAbsolute(git.toplevel) || typeof git.commonDir !== "string" || !path.isAbsolute(git.commonDir) || isForbiddenWorkspacePath(git.commonDir, config.projectRoot, process.env, true) || typeof git.pathspec !== "string" || git.pathspec !== (path.relative(git.toplevel, task.workspace).replace(/\\/g, "/") || ".") || !isWithin(git.toplevel, task.workspace))) throw new BridgeError("TASK_INDEX_INVALID", "任务仓库绑定或快照路径无效。");
+    if (snap !== undefined && (!git || !snap || typeof snap !== "object" || snap.ref !== `refs/gemini/snap/${task.id}` || !hash.test(snap.commit) || !hash.test(snap.head) || !Number.isFinite(snap.takenAt) || !Number.isSafeInteger(snap.files) || snap.files < 0 || !Number.isSafeInteger(snap.skipped) || snap.skipped < 0)) throw new BridgeError("TASK_INDEX_INVALID", "任务私有快照引用、提交或统计无效。");
   }
   async create(config: BridgeConfig, workspace: string, label = "修改任务"): Promise<ActiveTask> {
     const root = requireWorkspace(config, workspace);
@@ -206,17 +236,22 @@ export class WorktreeManager {
     const git = await probeGit(root);
     // 并发创建不同工作区任务时此上限为软上限；放在此处可保证原地模式检查与 tasks.set 之间无 await。
     if (this.list().filter(task => task.state === "active").length >= 32) throw new BridgeError("TASK_LIMIT", "活跃编辑任务已达到 32 个，请先收尾已有任务。");
-    if (git.kind === "inside") throw new BridgeError("GIT_ROOT_REQUIRED", "编辑工作区属于 Git 仓库子目录；请传入该 Git 仓库根目录以启用隔离副本，不可绕过隔离原地修改。");
     if (git.kind === "unknown") throw new BridgeError("GIT_STATE_UNKNOWN", "无法安全识别该目录的 Git 仓库状态（仓库元数据可能损坏或受限），已拒绝创建编辑任务。");
-    if (git.kind === "none" || git.kind === "unborn") {
-      for (const existing of this.tasks.values()) {
-        if (existing.state === "active" && existing.mode === "in-place" && (isWithin(existing.workspace, root) || isWithin(root, existing.workspace))) throw new BridgeError("TASK_CONFLICT", `该目录或其父/子目录已存在活跃原地编辑任务（task_id: ${existing.id}），请复用该 task_id 或先调用 dsh_finish 收尾。`);
-      }
+    for (const existing of this.tasks.values()) {
+      if (existing.state === "active" && existing.mode === "in-place" && (isWithin(existing.workspace, root) || isWithin(root, existing.workspace))) throw new BridgeError("TASK_CONFLICT", `该目录或其父/子目录已存在活跃原地编辑任务（task_id: ${existing.id}），请复用该 task_id 或先调用 dsh_finish 收尾。`);
+    }
+    if (git.kind === "inside" && (useWorktree(config, root) || !git.head || !git.commonDir)) throw new BridgeError("GIT_ROOT_REQUIRED", "Worktree 模式必须使用有提交的 Git 仓库根目录，请授权并传入仓库根目录。");
+    if (git.commonDir && isForbiddenWorkspacePath(git.commonDir, config.projectRoot, process.env, true)) throw new BridgeError("GITDIR_FORBIDDEN", "主仓库元数据指向系统、凭据或桥接自身目录，禁止创建任务。");
+    if (git.kind === "none" || git.kind === "unborn" || !useWorktree(config, root)) {
       const storeRoot = assertStoreRoot(config), id = randomUUID(), backupDir = path.join(storeRoot, `inplace-${id}`);
       initBackupStore(backupDir, id, root);
-      const task: ActiveTask = { mode: "in-place", id, workspace: root, storeRoot, backupDir, label, createdAt: Date.now(), state: "active" };
+      const task: ActiveTask & InPlaceTask = { mode: "in-place", id, workspace: root, storeRoot, backupDir, label, createdAt: Date.now(), lastActiveAt: Date.now(), state: "active", ...(git.head && git.commonDir ? { git: { toplevel: git.toplevel!, commonDir: git.commonDir, pathspec: path.relative(git.toplevel!, root).replace(/\\/g, "/") || "." } } : {}) };
       this.tasks.set(id, task); this.persist();
-      task.handle = await createAgent(this.ctx, task);
+      if (task.git) {
+        try { task.snap = await this.snapshots.create(task); this.persist(); }
+        catch (error) { task.notice = `Git 私有快照未能建立，已降级为逐文件备份（${error instanceof BridgeError ? error.code + "：" + error.message : "请在本机检查仓库状态与权限"}）；仍可用 discard 回滚经 dsh_edit 修改的文件。`; }
+      }
+      await this.ensureHandle(task);
       return task;
     }
     const common = git.commonDir!;
@@ -236,12 +271,12 @@ export class WorktreeManager {
     const task: ActiveTask = { mode: "worktree", id, workspace: root, worktreeDir: fs.realpathSync.native(worktreeDir), worktreeRoot, branch, mainGitCommonDir: common, realWorktreeGitDir, initialCommit, label, createdAt: Date.now(), state: "active" };
     this.tasks.set(id, task); this.persist();
     // 先持久化可恢复信息，再创建 Agent，初始化失败也不丢失隔离目录。
-    task.handle = await createAgent(this.ctx, task);
+    await this.ensureHandle(task);
     return task;
   }
   get(taskId: string, config: BridgeConfig): ActiveTask {
     const task = this.tasks.get(taskId);
-    if (!task || task.state !== "active") throw new BridgeError("TASK_NOT_ACTIVE", "任务不存在或已结束。");
+    if (!task || task.state !== "active") throw new BridgeError("TASK_NOT_ACTIVE", "任务不存在或已结束，可能已因闲置被自动收尾，省略 task_id 即可重新开启。");
     requireWorkspace(config, task.workspace);
     if (task.mode === "in-place") {
       if (normalizedPath(fs.realpathSync.native(task.workspace)) !== normalizedPath(task.workspace)) throw new BridgeError("TASK_PATH_CHANGED", "任务工作区物理位置已改变。");
@@ -260,7 +295,12 @@ export class WorktreeManager {
   async ensureHandle(task: ActiveTask): Promise<AgentHandle> {
     if (task.cleanupAction) throw new BridgeError("TASK_FINISHING", "任务正在收尾，仅可重试相同的 dsh_finish 操作。");
     if (task.mode === "in-place" && !fs.existsSync(path.join(task.backupDir, "manifest.json"))) throw new BridgeError("BACKUP_MISSING", "任务备份清单缺失，请用 dsh_finish(action=\"keep\") 释放任务。");
-    if (!task.handle) task.handle = await createAgent(this.ctx, task);
+    if (!task.handle) {
+      task.handlePromise ??= createAgent(this.ctx, task);
+      const pending = task.handlePromise;
+      try { task.handle = await pending; }
+      finally { if (task.handlePromise === pending) task.handlePromise = undefined; }
+    }
     return task.handle;
   }
   private async safeChanges(task: WorktreeTask, config: BridgeConfig): Promise<Array<{ status: string; file: string }>> {
@@ -277,7 +317,8 @@ export class WorktreeManager {
   }
   async reviewTask(config: BridgeConfig, taskId: string, filePath?: string, page = 1): Promise<string> {
     const task = this.get(taskId, config);
-    if (task.mode === "in-place") return reviewInPlaceTask(task, config, filePath, page);
+    this.touch(task);
+    if (task.mode === "in-place") return reviewInPlaceTask(task, config, filePath, page, async excluded => task.snap ? this.snapshots.externalChanges(task, config, excluded, filePath) : "");
     const changes = await this.safeChanges(task, config);
     // Git porcelain 恒输出正斜杠路径；Windows 下需将 path.relative 的反斜杠归一化后再比对。
     const relative = filePath ? path.relative(task.worktreeDir, assertFileAllowed(task.worktreeDir, filePath, config)).replace(/\\/g, "/") : undefined;
@@ -295,6 +336,7 @@ export class WorktreeManager {
     return paginate(summary + tracked + untracked, page, `继续调用 dsh_review(task_id="${taskId}", page=${page + 1})`);
   }
   private async disposeHandle(task: ActiveTask): Promise<void> {
+    if (task.handlePromise) { try { task.handle = await task.handlePromise; } finally { task.handlePromise = undefined; } }
     if (task.handle) { await task.handle.dispose(); task.handle = undefined; }
   }
   private async removeWorktree(task: WorktreeTask): Promise<void> {
@@ -314,7 +356,7 @@ export class WorktreeManager {
   async finishTask(config: BridgeConfig, taskId: string, action: "keep" | "discard", commitMessage?: string): Promise<string> {
     const task = this.get(taskId, config);
     if (task.cleanupAction && task.cleanupAction !== action) throw new BridgeError("TASK_FINISHING", "收尾已开始，请重试原来的 action，避免误删已验收的快照。");
-    if (task.mode === "in-place") return finishInPlaceTask(task, config, action, () => this.persist(), () => this.disposeHandle(task), commitMessage);
+    if (task.mode === "in-place") return finishInPlaceTask(task, config, action, () => this.persist(), () => this.disposeHandle(task), commitMessage, () => this.releaseSnapshot(task));
     let committed = action === "keep" && Boolean(task.snapshotCommit);
     if (action === "keep" && !task.cleanupAction) {
       const currentCommit = (await runSafeHostGit(task, ["rev-parse", "HEAD"])).trim();
@@ -344,8 +386,66 @@ export class WorktreeManager {
     this.persist();
     return committed ? `已提交快照并清理隔离目录；保留分支 ${task.branch}。主工作区未合并。\n本机查看：git log ${task.branch}\n本机比较：git diff HEAD...${task.branch}\n确认后自行合并：git merge ${task.branch}` : action === "keep" ? "任务没有文件改动，已清理空 Worktree 与空分支。" : "已释放 Agent、取消关联后台任务并清理隔离目录与分支。";
   }
+  private async releaseSnapshot(task: InPlaceTask): Promise<void> {
+    if (!task.snap) return;
+    try { await this.snapshots.remove(task); delete task.snap; this.persist(); }
+    catch { console.warn("私有快照引用清理失败，已保留记录供回收器重试；文件备份收尾继续进行。"); }
+  }
+  backupBytes(task: InPlaceTask, config: BridgeConfig): number {
+    assertBackupBinding(task, config);
+    let total = 0;
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const file = path.join(dir, entry.name), stat = fs.lstatSync(file);
+        if (stat.isSymbolicLink()) throw new BridgeError("TASK_PATH_CHANGED", "备份目录存在链接，已暂停自动回收。");
+        if (stat.isDirectory()) walk(file); else if (stat.isFile()) total += stat.size;
+      }
+    };
+    if (fs.existsSync(task.backupDir)) walk(task.backupDir);
+    return total;
+  }
+  listUntrackedManagedDirs(config: BridgeConfig): string[] {
+    try {
+      const root = config.isolation.worktree_root;
+      if (!fs.existsSync(root)) return [];
+      const tracked = new Set(this.list().filter(task => task.state === "active").map(task => path.basename(task.mode === "worktree" ? task.worktreeDir : task.backupDir).toLowerCase()));
+      return fs.readdirSync(root).filter(name => /^(task|inplace)-[a-f0-9-]+$/i.test(name) && !tracked.has(name.toLowerCase())).sort();
+    } catch { return []; }
+  }
+  async pruneSnapshots(config: BridgeConfig, now: number, locked: (task: InPlaceTask, action: () => Promise<void>) => Promise<void>): Promise<void> {
+    const repos = new Map<string, InPlaceTask>();
+    for (const task of this.tasks.values()) {
+      if (task.mode === "in-place" && task.git && config.allowed_workspaces.some(root => isWithin(root, task.workspace))) repos.set(normalizedPath(task.git.commonDir), task);
+    }
+    for (const task of repos.values()) {
+      try {
+        await assertRepoMatchesTask(task, task.git!.toplevel);
+        let refs = await this.snapshots.listRefs(task);
+        const activeRefs = new Set([...this.tasks.values()].flatMap(item => item.state === "active" && item.mode === "in-place" && item.git && normalizedPath(item.git.commonDir) === normalizedPath(task.git!.commonDir) ? [`refs/gemini/snap/${item.id}`] : []));
+        for (const ref of refs.filter(ref => !activeRefs.has(ref.ref) && now - ref.takenAt > 3_600_000)) {
+          await this.snapshots.remove({ ...task, snap: { ...ref, head: ref.commit, files: 0, skipped: 0 } });
+          refs = refs.filter(item => item.ref !== ref.ref);
+        }
+        const maximum = isolationSettings(config).max_git_snapshots_per_repo;
+        const times = new Map([...this.tasks.values()].flatMap(item => item.state === "active" && item.mode === "in-place" && item.snap ? [[item.snap.ref, item.snap.takenAt] as const] : []));
+        for (const ref of refs.sort((a, b) => (times.get(a.ref) ?? a.takenAt) - (times.get(b.ref) ?? b.takenAt) || a.ref.localeCompare(b.ref))) {
+          if (refs.length <= maximum) break;
+          const owner = [...this.tasks.values()].find(item => item.mode === "in-place" && item.state === "active" && item.git && normalizedPath(item.git.commonDir) === normalizedPath(task.git!.commonDir) && item.snap?.ref === ref.ref);
+          if (!owner || owner.mode !== "in-place" || owner.cleanupAction || !config.allowed_workspaces.some(root => isWithin(root, owner.workspace))) continue;
+          await locked(owner, async () => {
+            if (owner.state !== "active" || owner.cleanupAction || owner.snap?.ref !== ref.ref) return;
+            await this.snapshots.remove(owner); delete owner.snap; this.persist();
+            owner.notice = "该任务的 Git 私有快照已因数量上限自动清理；逐文件备份仍可用于 discard。";
+            refs = refs.filter(item => item.ref !== ref.ref);
+          });
+        }
+      } catch { console.warn("Git 私有快照巡检失败，已保留引用供下次重试，不阻断其他仓库与服务启动。"); }
+    }
+  }
   async dispose(): Promise<void> {
     const failures: unknown[] = [];
+    // 恢复未完成时禁止写回部分索引，否则启动失败后的退出清理会丢失未接管记录。
+    if (this.indexReady) { try { this.persist(); } catch (error) { failures.push(error); } }
     for (const task of this.tasks.values()) { try { await this.disposeHandle(task); } catch (error) { failures.push(error); } }
     for (const entry of this.commandAgents.values()) { try { await entry.handle.dispose(); } catch (error) { failures.push(error); } }
     this.commandAgents.clear();

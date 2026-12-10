@@ -1,6 +1,6 @@
 ﻿# Gemini Desktop ↔ 本地 DSH 纯手脚底座 MCP 桥接设计方案（v2.1 终审定稿版）
 
-> **版本说明**：原有兼容基线来自 Windows 64-bit、`dsh 0.1.5-rc.1`、Node.js `v24.15.0`、Gemini Desktop `1.24.1` 的历史联调。本次两档权限与双模式编辑按已审批规格改造，仅完成代码、测试编写及静态审查，尚未构建、运行测试或真机验证。本地 `.agents/skills` 只读接入同样仅完成实现、离线用例编写与静态审查。
+> **版本与验证口径说明**：历史真机全链路基线来自 Windows 11 64-bit、`gemini-dsh-bridge 0.1.0`、`dsh 0.1.5-rc.1`、Node.js `v24.15.0`、Gemini Desktop `1.24.1`（OAuth 2.1 + Tailscale Funnel + Worktree + 多帧 Zstd 历史读取）。后续增量演进（两档权限、原地直改+私有快照+自动回收、双模式 `delete`、本地 `.agents/skills`、统一任务恢复视图与命令风险边界提示）均在 `tests/bridge.test.ts` 中补齐了离线自动化测试用例（含真实 Windows Git、模拟 `dsh` 上下文）；当前提交的编译构建、离线测试执行、真实 Windows ACL 写入拦截以及 Gemini Desktop 端到端联调需在部署机按版本单独核验（详见 `README.md` 版本基线与分层验证状态表及本文第 8 节）。
 
 ---
 
@@ -16,10 +16,10 @@
 | **大脑与费用** | 双大脑：Gemini 派活 → `dsh headless` 再调 DeepSeek API（花两份额度） | **单大脑**：100% 仅由 Gemini Desktop 思考，**物理禁用 `dsh` 内一切 LLM 与外发插件（0 DeepSeek 消耗，无需 API Key）** |
 | **底层接法** | 子进程调 `dsh --profile headless --json --session-id`（本机无此参数，无法运行） | **原生 `dsh` Cordis 插件**：挂载进独立 `gemini-bridge` profile，直接调 `ctx.tools`、`ctx.agents`、`ctx.jobs` |
 | **公网通道成本** | 默认 Cloudflare Tunnel（需自购域名） | **Tailscale Funnel 个人免费版（永久 0 元、免买域名、自带受信 HTTPS 证书）** |
-| **写代码安全** | 笼统创建分支或子进程黑盒写入 | **两档权限 + 双模式**：Git 根目录外部 Worktree 隔离并安全代提交；普通/无提交目录修改或删除前备份文件与原目录结构，冲突预检后恢复内容及空目录 |
+| **写代码安全** | 笼统创建分支或子进程黑盒写入 | 默认原地直改 + 逐文件备份回滚 + Git 私有快照审阅；可选 Worktree；原地任务自动复用、过期自动保留清理 |
 | **命令执行边界** | 误以为沙盒能防一切读取 | 如实对齐 Windows `WRITE_RESTRICTED` 物理边界：**默认关闭远程命令执行（`enable_pwsh: false`）**，按需分档开启 |
 | **历史会话互通** | 不支持 | 兼容读取 `~/.dsh/sessions` 全部版本（`v0~v3` 走原生接口，`v4+` 走 Node 24 内置 `zlib.zstdDecompressSync`） |
-| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **7 个核心工具**：只读免开任务，首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
+| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **8 个核心工具**：只读免开任务（含 CodeGraph 代码关系检索），首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
 
 ---
 
@@ -60,10 +60,11 @@ Tailscale Funnel 免费公网入口 (https://<machine>.<tailnet>.ts.net → 0 �
    ├── [鉴权与协议网关] 单用户 OAuth 2.1 (精确回调白名单 + 首次绑定后关 DCR + 指数退避)
    │                   + Streamable HTTP MCP (/mcp) + 操作审计日志 (logs/audit.jsonl)
    ├── [权限与路径守卫] read_write / read_only 最长匹配 + 热加载失败写熔断 + 双向敏感过滤
-   ├── [任务分流 probeGit] Git 子目录/异常元数据拒绝；同一外部托管区存两类任务
-   │      ├── root：task-<id> Worktree + 固定 --git-dir + 宿主快照代提交（主工作区不变）
-   │      └── none/unborn：inplace-<id> 原始 blob + pending/pendingDelete 清单与 removedDirs（原目录立即改变）
-   │                          └── keep 清备份 / discard 全量预检 → 逐文件原子恢复
+   ├── [任务分流 probeGit] 默认原地修改，同工作区 acquire 复用；异常元数据拒绝
+   │      ├── root/inside：inplace-<id> 文件备份 + refs/gemini/snap/<id> 编辑前私有快照
+   │      ├── none/unborn：inplace-<id> 文件备份（不创建 Git 仓库）
+   │      └── 可选 Worktree：仅 Git 根；task-<id> + 固定 gitdir + 宿主代提交
+   │             原地 keep/自动回收保留改动并清双备份；discard 唯一来源为逐文件备份
    └── [DSH 纯手脚内核]（物理禁用全部 LLM / Web / Telemetry / Tool-Jobs 唤醒）
           ├── ctx.agents + agent.session.append("sandbox/mode")（绑定工作区与读写策略）
           ├── ctx.tools.execute({ callId, name, arguments, agent, signal })
@@ -83,7 +84,7 @@ Tailscale Funnel 免费公网入口 (https://<machine>.<tailnet>.ts.net → 0 �
 3. 实测 Gemini 云端单次 MCP 工具调用的真实超时秒数。
 
 ### 4.2 配置文件与白名单延迟维护（`config.yaml`）
-支持两档白名单和空子键，保存后下一次工具调用生效，**无需重启服务**。当前部署配置保留 10 个路径（3 个可写、7 个只读）；以下为配置格式示例：
+支持两档白名单和空子键，保存后下一次工具调用生效，**无需重启服务**。仓库默认提交的 `config.yaml` 保持空白名单与命令关闭（部署前请在本机按实际授权填写）；以下为配置格式示例：
 
 ```yaml
 server:
@@ -94,11 +95,14 @@ server:
 # 两档目录必须已存在；各档独立配置 enable_pwsh 与 paths（空档可写 []、null 或省略）
 allowed_workspaces:
   read_write:
-    enable_pwsh: true
+    # 注意：开启后允许命令执行；Windows WRITE_RESTRICTED 仅限制写入，不限制读取当前账户其他文件与联网。
+    # 普通/无提交可写目录中，命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。
+    enable_pwsh: false
     paths:
       - "C:/Projects/YourRepo"
       - "C:/Projects/PlainFolder"
   read_only:
+    # 注意：只读档开启 enable_pwsh 仍允许命令读取当前 Windows 账户其他文件并联网，请勿等同于隔离读取。
     enable_pwsh: false
     paths:
       - "C:/Documents"
@@ -125,6 +129,11 @@ isolation:
   # Worktree 与原地备份均须在桥接项目之外，且不得与任一白名单目录包含或被包含
   worktree_root: "%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"
   branch_prefix: "task/gemini-"
+  git_mode: "in_place"                 # 或 worktree，旧配置缺省为原地
+  worktree_workspaces: []               # 必须存在、非禁入且位于可写白名单内
+  implicit_task_ttl_hours: 48            # >0 且 ≤8760
+  max_backup_total_mb: 256               # 整数 1～65536，建议 ≥64
+  max_git_snapshots_per_repo: 10         # 整数 1～100
 
 oauth:
   # 首次在 Gemini 完成绑定后建议改为 false，彻底关闭动态客户端注册接口
@@ -138,10 +147,21 @@ oauth:
 
 `BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
 
+### 4.2.1 私有快照、任务恢复与自动回收
+
+- `isolation` 严格拒绝未知键。新字段在类型中可选，由 isolationSettings 统一补缺省；强制 Worktree 目录经路径展开及真实路径验证，错误加载继续沿用旧快照并熔断写入。
+- 原地任务持久化可选 git（toplevel/commonDir/pathspec）、snap（ref/commit/head/takenAt/files/skipped）和 lastActiveAt（旧记录取 createdAt）。恢复校验精确 ref 名、40/64 位提交、路径与禁入规则；引用缺失或不匹配则清 snap、告警并继续用逐文件备份。Agent 懒创建并记忆化创建中的 Promise，避免并发读取重复创建；内存提示和 Promise 不写入索引。
+- 快照用 ls-files -z 列举已跟踪及未忽略的未跟踪普通文件，取当前磁盘内容而非 HEAD。子目录 pathspec 仅覆盖工作区；链接、子模块、含换行路径及大于 32 MiB 文件跳过计数。候选不超过五万个、总量不超过 1 GiB、全过程限时 60 秒。空列表初始化空索引，可正常生成空树。
+- hash-object --no-filters 不运行 clean 过滤器；临时 GIT_INDEX_FILE 配合 update-index -z --index-info、write-tree、commit-tree -p HEAD、update-ref 原子创建 refs/gemini/snap/<id>。路径为正斜杠、输入固定 UTF-8 原始字节，不经 PowerShell 转码；不碰真实索引、HEAD、分支、stash。禁用钩子、fsmonitor 和签名，finally 清临时索引。ref 释放后对象交 Git 自身垃圾回收。
+- 编辑、带任务的读取/审阅/命令刷新活跃时间，每任务每 60 秒最多落盘一次，正常关闭补存最终时间。配置只影响新任务模式。锁以任务工作区为键；不重叠子目录可并行，重叠请求及后台命令串行；纯读取不加锁，Worktree 收尾兼锁工作区。
+- planReap 为纯函数：先 TTL，再 LRU；容量超限时降到九成。壳层启动恢复后巡检、每十分钟巡检、编辑/收尾完成释放锁后最短一分钟触发。仅自动 keep 原地任务；移出白名单只计容量、不回收，有重叠 running/stopping 作业保护，配置错误或关闭时暂停。最多等任务锁 50 毫秒，锁内重检时间、权限、后台作业与容量；成功记录 auto_reap。自动收尾之后不能 discard。
+- 每仓库引用上限先删除非活跃任务且超过一小时的孤儿，再摘最旧任务的快照引用；任务和逐文件备份保留。无索引的备份目录不自动删除。
+- Git 与 CodeGraph 子进程通过独占临时文件描述符传递字节，兼容 Windows 受限环境的命名管道限制；异步等待、保留超时及每路 16 MiB 输出上限，完成后清理临时文件，不经 Shell。
+
 ### 4.3 命令执行（`pwsh`）的分档安全控制
 由于 Windows 自带 `WRITE_RESTRICTED` 沙盒不限制读取磁盘其他文件与联网，命令执行在 `allowed_workspaces.read_write` 与 `allowed_workspaces.read_only` 两档内各自通过 `enable_pwsh` 精细控制（任一档位为 `true` 时向 MCP 注册 `dsh_pwsh` 与 `dsh_job`）：
-- **两档全关（`enable_pwsh: false`）**：默认注册 7 个代码探索、修改、Diff 审查、历史与技能查看工具（skills.enabled 关闭后减少 1 个），子进程零启动。
-- **`read_write.enable_pwsh: true`**：允许在可写档位的 Worktree 隔离任务及非 Git 原地任务（或免任务普通可写目录）中以 `workspace-write` 沙盒执行编译与测试命令；若对有提交的 Git 仓库未传 `task_id` 直接传 `workspace`，默认采用 `read-only` 沙盒以防意外直改主分支。
+- **两档全关（`enable_pwsh: false`）**：默认注册 8 个代码探索、CodeGraph 关系检索、修改、Diff 审查、历史与技能查看工具（skills.enabled 关闭后减少 1 个），不开放任意命令执行。
+- **`read_write.enable_pwsh: true`**：Worktree 副本、普通/无提交可写目录用 `workspace-write`；Git 原地任务（含 inside）无论是否传 task_id，一律另建临时 Agent 用 `read-only`，防止写入真实 `.git/hooks` 与 `.git/config`。
 - **`read_only.enable_pwsh: true`**：允许对只读档目录免建任务直接传 `workspace` 运行查看或诊断命令，全程强制使用 `read-only`（Windows `WRITE_RESTRICTED`）沙盒；已有任务热切回只读档后执行命令也会自动降级为只读沙盒。
 - 如需进一步封死命令跨目录读取，可新建专用低权限 Windows 本地账户运行桥接服务并仅授予目标目录 NTFS 权限。
 
@@ -150,7 +170,7 @@ oauth:
 2. **搜索结果二次清洗**：`glob` 与 `grep` 搜索整个目录时，桥接层对返回的每一条文件路径再次匹配 `blocked_file_patterns`，自动剔除命中敏感模式的条目；若结果超长触发 `dsh` 本地 `spill` 临时文件提示，桥接层自动剥离本地临时路径并替换为 `offset` 分页续读指引。
 3. **操作审计留痕**：直接调用 `ctx.tools.execute` 不会自动写入 `dsh` 对话事件流；桥接层独立将每次工具调用的时间、参数摘要与结果状态追加写入 `logs/audit.jsonl`。
 4. **可写权限与分档命令守卫**：目录先 `requireWorkspace` 再 `requireWritable`；每个文件再次按物理路径检查嵌套只读覆盖。Worktree 文件与命令目录映射回原工作区后做同一最长匹配检查。切回只读禁止编辑，命令按 `read_only.enable_pwsh` 决定禁止或降级为只读沙盒，仍允许读取、审阅、收尾（包括还原）；移出白名单的任务恢复时校验绑定后保留，但不预建 Agent。后台作业 list/output 隐藏移出目录的任务，kill 仍允许本桥接活跃句柄止损。
-5. **原地文件与目录防护**：写入只接受独立普通文件；删除支持普通文件与目录，逐段 lstat 拒绝符号链接/目录联接、跨卷挂载及类型变化。子树按工作区根相对路径逐节点检查敏感规则、硬性禁入和嵌套只读权限；原地文件要求 nlink === 1。单次删除最多 512 个节点、相对子树深度 32 层；单文件原始备份上限 32 MiB、单任务累计 64 MiB、原有目录记录最多 1024 项。最近现存父目录的 Git 探测若为 root/inside/unknown 则拒绝；Git 探测最后一次 await 返回后，预检、备份与清单落盘、逐文件 unlink/自底向上 rmdir、finally 对账全程同步，不使用递归 rm。Windows 仅 EPERM/EACCES 时重检后 chmod 并重试一次。外部托管区由 `assertStoreRoot` 统一校验；备份目录、清单与 blob 均检查绑定及链接。
+5. **原地文件与目录防护**：写入只接受独立普通文件；删除逐段 lstat 拒绝链接、跨卷与类型变化，并逐节点检查敏感、禁入及嵌套只读规则。原地文件 nlink === 1；单次删除最多 512 节点、深度 32，原始备份每文件 32 MiB、每任务 64 MiB、原有目录记录 1024 项。最近现存父目录经 assertRepoMatchesTask 检查：none/unborn 仅限无 Git 任务，root/inside 必须与任务仓库绑定一致，嵌套其他仓库及 unknown 拒绝。最后一次 await 后预检、备份、删除与 finally 对账同步执行。Windows 仅 EPERM/EACCES 时重检并 chmod 后重试一次；外部托管区、清单和 blob 均校验绑定及链接。
 6. **备份状态与回滚**：`manifest.json` 用 UTF-8 BOM 原子落盘，首次写入或删除前保存原字节 blob 并置 pending；删除另置可选 pendingDelete、以 removedDirs 记录原有目录，成功删除将 current 置 null。备份失败清理本批 blob；部分删除按实际磁盘结果撤掉未使用的新条目并清除 pending，不将未删文件误标 tainted。重启分别对账普通写入和主动删除；外部改动标记永不自动清除。discard 全量检查 blob、路径、磁盘版本及原目录占用，冲突零写入；通过后释放 Agent、逐文件 fsync/rename 恢复或移除新建文件，计算原有目录与全部祖先的保护集，再清理非保护的新建空目录，最后自浅到深逐级 mkdir 恢复原有空目录。中断可重试；禁止原文件/目录类型互换，允许同名文件重写和原目录内重建文件。
 
 ### 4.5 OAuth 2.1 与 Tailscale Funnel 反代加固
@@ -160,34 +180,37 @@ oauth:
 
 ---
 
-## 5. 精简高效的 MCP 工具契约（7 个核心工具 + 2 个可选命令工具）
+## 5. 精简高效的 MCP 工具契约（8 个核心工具 + 2 个可选命令工具）
 
 为适配 Gemini 云端模型特点，去掉所有嵌套联合类型数组，全部采用**扁平字段 + 96KB 单次响应上限 + 自动任务管理**：
 
-### 核心工具（默认 7 个，skills.enabled 可隐藏技能工具）
+### 核心工具（默认 8 个，skills.enabled 可隐藏技能工具）
 
 1. `workspace_list()`（只读）
-   - 每项返回 `workspace`、`access`、`access_label`、`git`（none/unborn/root/inside/unknown）、`edit_mode`（none/worktree/in-place-backup/unavailable）、`pwsh_available`；root 额外返回 branch/clean，单目录异常写 note。活跃任务含 task_id/workspace/mode/label/status，仅 Worktree 有 branch；移出白名单只提示暂停计数，配置损坏返回 config_warning，空名单提供两档示例。
+   - 每项返回权限、git、edit_mode（in-place-git/in-place-backup/worktree/none/unavailable）、pwsh_available、pwsh_sandbox（workspace-write/read-only/disabled）、开启命令时的 `pwsh_boundary` 风险边界说明与可复用 active_task_id；root 额外有 branch/clean。
+   - 顶层 `pwsh_access` 在任一档位开启命令时附 `pwsh_warning` 风险警示；顶层 `isolation` 回显五个可选配置的实际值；若托管区存在未记录在索引中的 `task-*` / `inplace-*` 目录，顶层返回 `untracked_managed_dirs`（含 `store_root`、`dirs` 与人工核对提示）；暂停目录不暴露路径，配置损坏提示写熔断。
+   - 每个未收尾任务统一返回 `recovery_state`（`ready` / `conflict` / `finishing_keep` / `finishing_discard` / `backup_missing` / `backup_corrupted`）及异常时的 `recovery_hint`、`idle_hours`、`expires_in_hours`（Worktree 为 null）、`pwsh_sandbox` 与 `pwsh_boundary`；Worktree 附 `branch`、`worktree_dir` 及已有 `snapshot_commit`；原地任务附 `backup_dir`、`backup_summary`（清单状态、跟踪文件数、已删目录数、tainted 与冲突计数、备份字节数）以及 `snapshot`（ref、前八位提交、文件数、跳过数或 null）。
 
 2. `dsh_inspect(workspace: string, ops: Array<{ kind: "glob" | "grep" | "read", pattern?: string, file_path?: string, include?: string, offset?: number, limit?: number }>, task_id?: string)`（只读）
    - **免开任务直接探索**：传 `workspace` 即可在一次请求里批量执行最多 16 步找文件（`glob`）、搜代码（`grep`）或分页读文件（`read`）。单次 `read` 由 `bridge.patch.yml` 中 `tool-fs` 的 `readLimit: 10000` 和 `readMaxBytes: 80KB` 控制，超出时返回 `offset` 续读提示。
    - 传 `task_id` 时，Worktree 读取隔离目录，原地任务读取原目录，均使用同一任务 Agent 登记“先读后改”版本；切回只读仍可读取。总输出不超过 `96KB` 且单批耗时预算 `25 秒`，超限提示下一批起点。
 
 3. `dsh_edit(workspace: string, ops: Array<{ kind: "edit" | "write" | "delete", file_path: string, old_string?: string, new_string?: string, content?: string, replace_all?: boolean, recursive?: boolean }>, task_id?: string, label?: string)`（可写目录编辑与删除）
-   - 先检查配置熔断、目录可写、任务归属、所有操作字段与目标文件可写，再创建/复用任务。Git root 自动建立外部 Worktree，none/unborn 创建原地备份任务；inside/unknown 拒绝。回复首部明确 task_id 与模式，部分失败仍保留该首部供续用。最多 32 个活跃任务，原地任务同目录及父子目录互斥（含收尾中）。
-   - 首次自动任务的 edit 可以预读已有文件；write 覆盖仍须在同一 task_id 先读。原地每次写入先 prepareInPlaceWrite，再调用原生工具，最后 settle；保留 FS_NOT_OBSERVED / FS_STALE_VERSION 保护。
+   - 先检查熔断、可写权限、任务归属、操作字段及文件权限，再 acquire。默认 root/inside 建 Git 原地任务并尝试快照，none/unborn 仅备份；unknown 拒绝。git_mode 或强制目录选择 Worktree 时只接受 Git 根。同工作区既有原地任务自动复用，配置改成 Worktree 后仍复用；create 保持严格冲突语义。父子任务及收尾中的任务仍互斥，冲突返回 task_id。最多 32 个活跃任务。
+   - 回复首行 task_id，区分三种模式；原地模式提示闲置期限、无需显式收尾、自动保留之后不能撤销；快照失败原因只提示一次。无 task_id 的 edit 预读，write 覆盖仍须同任务先读。写入沿用 prepareInPlaceWrite → 原生工具 → settle 与版本锁。
    - **逐项生效与回报**：`edit` / `write` 沿用原生工具与字段容忍度；仅 `delete` 支持 recursive，且不得携带 content/old_string/new_string/replace_all。宿主级 delete 非空目录须显式 recursive: true；根路径在建任务前拒绝，不留下孤立任务。删除前检查同任务及父子工作区所有句柄的 running/stopping 作业；原地 Git 探测返回后再次检查。成功返回文件/目录类型和删除计数；执行阶段失败可能部分生效，按磁盘结果保留可回滚记录，不承诺跨文件事务。
 
 4. `dsh_review(task_id: string, file_path?: string, page: number = 1)`（只读）
    - 查看隔离 Worktree 中的完整变更状态（含已修改文件与**新增未跟踪文件**）：第一页优先返回文件变更统计清单（`git status` + `diff --stat`）与前部 Unified Diff，可通过 `file_path` 或 `page` 按页细看，单页不超过 `96KB`。
    - Worktree 的跟踪补丁用 `--diff-filter=d` 排除删除正文，避免超大删除 diff 超过 Git 缓冲上限；完整 D 清单、删除数量和 diff --stat 仍保留。Git 不跟踪空目录，隔离副本删除空目录只返回即时计数，主工作区不变。
    - 原地任务按清单显示 M/A/无变化/D 与外部改动；文本修改用安全 git diff --no-index 并将头部路径重写为 a/b 相对路径，新文件复用 newFileHunk。任一侧大于 4 MiB 或含空字节只输出摘要；敏感路径/链接隐藏内容，显式敏感 file_path 报 FILE_BLOCKED；Windows 过滤不区分大小写并支持反斜杠。
+   - 有有效 Git 私有快照时增加第二段：重新列举当前磁盘文件并以 --no-filters 摘要与快照树对比，剔除 manifest 中本任务触碰的路径，仅列 M/A/D，最多 200 项、限时 20 秒；敏感或链接项合并计数隐藏。附 git show refs/gemini/snap/<id>:<路径> 人工核对指引；不展示外部文件正文。
    - 主动删除原文件使用校验过的原始 blob 生成 deletedFileHunk，超过 4 MiB、含空字节或超过 256 KiB 的文本仅摘要；任务新建后删除显示无变化，外部删除仍明确警告。removedDirs 展示 `D 路径/（已删除目录）`，路径过滤支持目录子树，敏感与链接路径隐藏。
 
 5. `dsh_finish(task_id: string, action: "keep" | "discard", commit_message?: string)`（状态收尾）
    - `keep`（验收通过）：由宿主桥接器通过安全固定的 `--git-dir` / `--work-tree` 将隔离分支内的改动（含新增文件）**自动生成一次快照提交**到 `task/gemini-<task_id>` 分支，释放内存中的 `dsh` Agent，并返回你在主仓库查看或合并该分支的本地 Git 命令提示（绝不自动合并污染主分支）。
    - `discard`（放弃重来）：释放 Agent、强杀关联任务、彻底删除该临时 Worktree 目录与临时分支。
-   - 原地 `keep` 保留原目录改动并删除备份，忽略 commit_message；`discard` 全量冲突预检后还原原字节、删除任务新建文件、保护原目录及其祖先并清理其他新建空父目录，再逐级恢复原有空目录。不恢复自定义 NTFS ACL 或只读属性。Worktree 文件删除进入快照后仍须用户合并分支才影响主工作区。BACKUP_MISSING 时不能回滚但允许 keep；收尾意图已持久化后只允许重试相同 action，重复完成报 TASK_NOT_ACTIVE。
+   - 原地 keep：先持久化意图、释放 Agent、删除 ref、删除备份、标记 kept；不提交、不改索引和 stash，忽略 commit_message。discard 唯一恢复来源仍为 manifest：全量预检、逐字节恢复文件及原目录、清理新建空目录，成功后删 ref 再删备份。有快照时冲突消息附人工恢复指引。ref 清理失败告警并交孤儿巡检处理，不阻断备份收尾。BACKUP_MISSING 只允许 keep；中断可重试相同 action，结束后 TASK_NOT_ACTIVE 提示可能被自动收尾。
 
 6. `dsh_history(action: "list" | "read", session_id?: string, workspace_filter?: string, limit: number = 20, offset: number = 0)`（只读）
    - 列出或分页读取 `~/.dsh/sessions` 中的本地历史会话（兼容 `v0~v4+` `.jsonl.zstd`，自动过滤掉本桥接器自己创建的无对话工具会话，按 `history_scope` 过滤工作区，折叠冗长推理过程并脱敏密钥文本）。
@@ -199,11 +222,14 @@ oauth:
    - frontmatter 对齐 dsh 文件技能：严格起止 `---`、BOM/CRLF 兼容、YAML maxAliasCount=32、合法 name 与 description，兼容三种 whenToUse 键；仅支持 disable-model-invocation 策略（布尔或 0/1），旧调用策略键无效。禁止模型调用的技能不列出、也不可加载或读取附属文件。
    - SKILL.md 上限 256KB，文本读取先检查前 8KB 空字节；附属文件上限 1MB，清单最多递归三层、展示 60 项并注明省略数。隐藏目录、敏感文件与外部链接不入清单。目录残留和隐藏/禁用条目静默忽略，异常最多展示前 5 条无正文摘要；完整文本先脱敏再做 96KB 分页，避免凭据跨页切断后漏脱敏，ToolBridge 出口继续统一脱敏。工作区技能附不受信任内容提示；审计只记 name/action/page 等安全摘要，不记 query 或正文。
 
-### 可选命令工具（2 个，任一档位 `enable_pwsh: true` 时注册；技能默认开启时总计 9 个）
+8. `dsh_codegraph(workspace: string, query: string, max_files: number = 12)`（只读）
+   - 仅在白名单工作区边界内向上查找 `.codegraph/` 索引目录（拒绝越界向上读取父目录索引），优先直接由 Node 拉起 `@colbymchenry/codegraph` 的 `npm-shim.js`（或 `CODEGRAPH_BIN` / 可执行文件，全程 `shell: false` 防参数注入），执行 `--no-color explore` 返回相关符号源码与调用链，过滤输出中可能命中的敏感文件片段并统一经 96KB 截断与脱敏。不加锁、不阻塞其他任务。
 
-8. `dsh_pwsh(command: string, description: string, task_id?: string, workspace?: string, workdir_rel?: string, timeout_ms: number = 30000, run_in_background: boolean = false)`
-   - 至少提供 `task_id` 或 `workspace`，按目标目录命中档位的 `enable_pwsh` 放行；配置损坏先熔断。可写档支持 Worktree 与原地目录（无 `task_id` 的已提交 Git 仓库默认只读沙盒），只读档强制只读沙盒。一律以后台方式启动并在 `timeout_ms`（≤30s）窗口内等待完成；超时未结束时自动转入后台继续运行并返回 `job_id`，由 `dsh_job` 查看输出或停止，不中途强杀。无任务后台句柄上限 16 个并自动淘汰已结束空闲句柄。
-9. `dsh_job(action: "list" | "output" | "kill", job_id?: string, wait_ms: number = 5000)`
+### 可选命令工具（2 个，任一档位 `enable_pwsh: true` 时注册；技能默认开启时总计 10 个）
+
+9. `dsh_pwsh(command: string, description: string, task_id?: string, workspace?: string, workdir_rel?: string, timeout_ms: number = 30000, run_in_background: boolean = false)`
+   - 至少提供 task_id 或 workspace，按目标档位 enable_pwsh 放行，配置损坏先熔断。Git 原地任务及免任务 root/inside 一律 read-only；Worktree 副本及 none/unborn 可写档用 workspace-write；只读档强制只读，unknown 拒绝。后台启动，前台最多等 30 秒，未结束返回 job_id；临时后台句柄上限 16 个，淘汰已结束会话。
+10. `dsh_job(action: "list" | "output" | "kill", job_id?: string, wait_ms: number = 5000)`
    - 从 `activeJobSources` 统一查询任务句柄与无任务后台命令句柄，list/output 只显示仍在白名单的工作区作业；kill 不受目录移出白名单影响。
 
 ---
@@ -224,9 +250,13 @@ gemini-dsh-bridge\
 │   ├── plugin.ts              # dsh Cordis 插件入口与生命周期托管
 │   ├── config_loader.ts       # config.yaml 热读取、禁入目录校验、物理路径与敏感文件双向过滤
 │   ├── worktree_manager.ts    # 双模式任务与恢复、Git 探测、安全 --git-dir、宿主代提交
+│   ├── git_snapshot.ts        # Git 私有基线、其他变化审阅与引用生命周期
+│   ├── task_reaper.ts         # TTL、LRU、保护与容量迟滞的纯计算
+│   ├── process_runner.ts     # 异步子进程的原始字节输入输出、超时及输出上限
 │   ├── in_place_backup.ts    # 文件备份、目录恢复、删除对账、差异审阅和冲突回滚
 │   ├── safe_delete.ts         # 双模式共用的子树预检、节点即时重检与自底向上删除
-│   ├── tool_bridge.ts         # 7(+2) 个 MCP 工具编排、96KB 分页截断、分键并发锁、超时转后台与 ctx.tools / ctx.jobs 适配
+│   ├── tool_bridge.ts         # 8(+2) 个 MCP 工具编排、96KB 分页截断、分键并发锁、超时转后台与 ctx.tools / ctx.jobs 适配
+│   ├── codegraph_reader.ts    # 本机 CodeGraph 只读索引检索、白名单边界校验、无 Shell 调用与敏感片段过滤
 │   ├── skill_reader.ts        # .agents/skills 只读发现、正文与附属文本读取、路径守卫
 │   ├── history_reader.ts      # sessionPersistence (v0~v3) + Node 24 zlib zstd (v4+) 历史读取与脱敏
 │   ├── oauth.ts               # OAuth 2.1 (RFC 9728/8414 + PKCE S256 + 精确回调 + 指数退避 + 哈希存储)
@@ -247,7 +277,7 @@ gemini-dsh-bridge\
 
 1. **阶段一（Phase 0 连通性实测，约 15 分钟）**：跑通 `Tailscale Funnel` + 极简 OAuth/MCP 探针，在你的 Gemini Desktop 里完成一次真机绑定测试，锁定 Google 精确 `redirect_uri` 与超时窗口。
 2. **阶段二（DSH 零 LLM 插件内核与安全护栏）**：初始化 `gemini-bridge` profile，验证 `--dump-config` 中所有 LLM 与外发模块全部 `disabled: true`；实现双向路径守卫、外部 Git Worktree 隔离器与宿主安全代提交。
-3. **阶段三（7+2 工具桥接与 `v0~v4+` 历史解码）**：接通 `dsh_inspect`、`dsh_edit`、`dsh_review`、`dsh_finish`、`dsh_history`、`dsh_skill`（及受开关控制的 `dsh_pwsh`/`dsh_job`）。
+3. **阶段三（8+2 工具桥接与 `v0~v4+` 历史解码）**：接通 `dsh_codegraph`、`dsh_inspect`、`dsh_edit`、`dsh_review`、`dsh_finish`、`dsh_history`、`dsh_skill`（及受开关控制的 `dsh_pwsh`/`dsh_job`）。
 4. **阶段四（全套安全自动化验收）**：覆盖空白名单拦截、软链/`..` 路径逃逸拦截、`grep` 敏感文件二次过滤、篡改 Worktree `.git` 防逃逸、主工作区零污染快照提交、OAuth PKCE 闭环与反代防误暴露测试。
 
 ## 8. 原地备份模式的限制与验收状态
@@ -255,18 +285,16 @@ gemini-dsh-bridge\
 - 管理任务 `dsh_edit` 触碰的文件与主动删除的原有目录结构，支持宿主级 delete 清理沙盒因缺少受限 SID 而无法移除的工作区内临时目录（如 PyInstaller `_MEI*`）；原目录立即变化，不是完整目录快照，也不是跨文件原子事务。当 `read_write.enable_pwsh: true` 时允许在原地目录执行命令，但命令自行产生的非 `dsh_edit` 文件改动不受备份跟踪（若命令修改了已备份文件，`discard` 会检测出冲突并零写入拦截）。原始字节与空目录可恢复，不恢复自定义 NTFS ACL、只读属性、时间戳、备用数据流等元数据。
 - 外部程序与桥接器之间没有文件系统互斥。每次写入和恢复前检查路径/摘要，回滚阶段逐文件原子替换，但不能消除本机进程在检查与操作之间的竞争；执行期间应避免外部同时写入。
 - tainted 永不自动清除；人工恢复到原始状态可跳过该文件后继续 discard。执行阶段中断保留备份，重试相同 discard。备份损坏需人工处理，缺失清单只允许 keep 释放。
-- 全部备份位于统一外部托管区，孤儿 task-* / inplace-* 只告警，不自动删除；不要手工清理尚未收尾的备份。明文备份可能包含已获授权的原文件内容，应按工作区数据同等保护。
-- 旧清单可兼容读取；含 pendingDelete/removedDirs 新字段的原地任务必须先收尾再降级，旧桥接器无法安全接管。
-- `tests/bridge.test.ts` 保留原有 36 个顶层测试并同时新增双模式删除用例（空目录/只读文件回滚、崩溃对账、旧清单兼容）与本地技能离线用例（临时目录、配置热切换、解析/分页/脱敏、附属文件守卫、软链与工作区覆盖）。全仓 79 项自动化安全与功能验收测试已通过。
+- 全部逐文件备份在外部托管区；无索引的 task-* / inplace-* 目录只告警，不删除。已索引原地任务按期限和容量自动 keep，之后不能撤销；明文备份应按工作区数据同等保护。
+- 兼容旧索引（mode 缺省为 worktree）及旧清单。降级至支持原地删除的上一版时，带 git 绑定的原地任务仅可收尾、不能继续编辑；更早版本须先收尾。
+- `tests/bridge.test.ts` 覆盖基础安全护栏、双模式编辑与删除、Git 私有快照与自动回收、本地 `.agents/skills` 只读加载以及 `workspace_list` 统一恢复视图与命令风险边界等离线自动化用例（含真实 Windows Git、模拟 `dsh` 上下文）。每次发布或变更后需分别在本机核验 `npm run build`、`npm test` 离线通过情况，以及真实 Windows ACL 写入限制与 Gemini Desktop 端到端绑定结果，不将离线用例通过等同于真机全链路已验收。
 
 ## 9. 已知体验边界与后续演进待办（TODO）
 
-1. **文件修改带“安全收尾”机制（Git 隔离不直改主目录 / 普通目录改前备份）**：
-   - **现状与注意事项**：普通目录（或无提交仓库）改动直接落盘，但后台自动保存改前单文件与目录结构备份，需通过 `dsh_finish(keep/discard)` 确认保留（清理备份）或一键撤销还原；已提交的 Git 仓库默认在外部隔离 Worktree 副本中修改，**不会直接改动当前主工作区文件**，`dsh_finish(keep)` 仅生成 `task/gemini-<task_id>` 快照分支，需人工确认或明确指示执行合并后才进入主分支。
-   - **待优化方向**：评估更顺滑的收尾提醒、可选受控自动合入主分支策略或过期备份/快照分支自动巡检清理机制。
+1. **原地任务隐式收尾**：修改立即可见，省略 task_id 自动复用；闲置或超容量自动保留清理，之后不能撤销。Worktree 为显式可选档，继续人工收尾及合并。
 2. **严格受限于 `config.yaml` 白名单通行证**：
    - **现状与注意事项**：桥接器仅能访问 `config.yaml` 中显式列入 `read_write` 或 `read_only` 的目录（保存即热生效，无需重启服务），无法像本地全局 Agent 那样随意跨任意未授权目录读写。
    - **待优化方向**：探索更便捷的工作区授权管理体验（如命令行快捷增删白名单路径与状态巡检脚本）。
 3. **分任务并发调度与前台超时自动转后台（云端单主脑）**：
    - **现状与注意事项**：纯读取与 `dsh_job` 不排队；同一工作区的修改和命令排队，最多等待 8 秒，超时返回 `WORKSPACE_BUSY` 提示稍后重试；不同任务与不同工作区可并发推进。`dsh_pwsh` 前台最多等待 `timeout_ms`（≤30 秒），超时未完自动转入后台并返回 `job_id` 继续运行，再通过 `dsh_job` 查看输出或停止。受限之处在于云端 Gemini 本身仍是单个主脑，不会自行派生多个独立子代理。
-   - **待优化方向**：进一步提升多窗口协作时的任务编排提示，以及过期备份与快照分支巡检清理。
+   - **待优化方向**：进一步提升多窗口协作提示，以及可选 Worktree 保留分支的人工清理指引。

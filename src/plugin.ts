@@ -15,9 +15,11 @@ export async function apply(ctx: DshContext, _pluginConfig?: Record<string, unkn
   const bridge = new ToolBridge(ctx, manager, loader.getConfigSnapshot, loader.lastError);
   let httpServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
   let disposed = false;
+  let reapTimer: ReturnType<typeof setInterval> | undefined;
   const dispose = async () => {
     if (disposed) return;
     disposed = true;
+    clearInterval(reapTimer);
     const failures: unknown[] = [];
     bridge.stopAccepting();
     try { await httpServer?.close(); } catch (error) { failures.push(error); }
@@ -28,6 +30,9 @@ export async function apply(ctx: DshContext, _pluginConfig?: Record<string, unkn
   ctx.effect(() => dispose);
   try {
     await manager.recover(config);
+    await bridge.reapIdleTasks();
+    reapTimer = setInterval(() => { void bridge.reapIdleTasks().catch(() => console.warn("自动回收未能完成，将在下次巡检重试。")); }, 10 * 60_000);
+    reapTimer.unref();
     httpServer = await startHttpServer(loader.getConfigSnapshot, bridge);
     console.info("桥接服务已绑定本机回环地址；远程命令默认关闭，工具会话仅在内存运行。");
   } catch (error) {

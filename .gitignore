@@ -7,3 +7,4 @@ data/
 logs/
 *.log
 gemini-code-1796633944933.md
+.codegraph/

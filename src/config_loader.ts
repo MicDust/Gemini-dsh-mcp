@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, IsolationSettings, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,7 +22,14 @@ const schema = z.object({
   server: z.object({ host: z.enum(["127.0.0.1", "::1"]), port: z.number().int().min(1).max(65535), public_base_url: z.string() }),
   allowed_workspaces: z.union([z.array(z.string().min(1)), z.object({ read_write: workspaceGroupSchema, read_only: workspaceGroupSchema }).strict()]),
   security: z.object({ blocked_file_patterns: z.array(z.string()), history_scope: z.enum(["allowed_only", "all"]), enable_pwsh: z.boolean().optional() }),
-  isolation: z.object({ worktree_root: z.string().min(1), branch_prefix: z.string().regex(/^task\/[A-Za-z0-9_-]+$/) }),
+  isolation: z.object({
+    worktree_root: z.string().min(1), branch_prefix: z.string().regex(/^task\/[A-Za-z0-9_-]+$/),
+    git_mode: z.enum(["in_place", "worktree"]).optional(),
+    worktree_workspaces: z.array(z.string().min(1)).optional(),
+    implicit_task_ttl_hours: z.number().positive().max(8760).optional(),
+    max_backup_total_mb: z.number().int().min(1).max(65536).optional(),
+    max_git_snapshots_per_repo: z.number().int().min(1).max(100).optional()
+  }).strict(),
   oauth: z.object({ allow_dynamic_registration: z.boolean(), access_token_ttl_hours: z.number().positive().max(8760), allowed_redirect_uris: z.array(z.string().url()) })
 }).strict();
 export function parseEnv(text: string): Record<string, string> {
@@ -51,6 +58,13 @@ export function skillSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = pro
     user_dir: expandPath("~/.agents/skills", env),
     workspace_skills: true
   });
+}
+export function isolationSettings(config: BridgeConfig): IsolationSettings {
+  return Object.freeze({ git_mode: config.isolation.git_mode ?? "in_place", worktree_workspaces: config.isolation.worktree_workspaces ?? [], implicit_task_ttl_hours: config.isolation.implicit_task_ttl_hours ?? 48, max_backup_total_mb: config.isolation.max_backup_total_mb ?? 256, max_git_snapshots_per_repo: config.isolation.max_git_snapshots_per_repo ?? 10 });
+}
+export function useWorktree(config: BridgeConfig, root: string): boolean {
+  const settings = isolationSettings(config);
+  return settings.git_mode === "worktree" || settings.worktree_workspaces.some(item => isWithin(item, root));
 }
 export function normalizedPath(value: string): string {
   let result = value.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
@@ -156,7 +170,7 @@ export function requireWorkspace(config: BridgeConfig, requested: string): strin
   return fs.realpathSync.native(physical);
 }
 // 目录权限按显式条目的最长路径匹配；同长度只读优先。
-export function workspaceAccess(config: BridgeConfig, physicalPath: string): WorkspaceAccess | undefined {
+export function workspaceAccess(config: Pick<BridgeConfig, "allowed_workspaces" | "writable_workspaces" | "readonly_workspaces">, physicalPath: string): WorkspaceAccess | undefined {
   const target = normalizedPath(physicalPath);
   const writable = config.writable_workspaces ?? [];
   const readonly = config.readonly_workspaces ?? config.allowed_workspaces.filter(root => !writable.some(item => normalizedPath(item) === normalizedPath(root)));
@@ -250,6 +264,8 @@ export class ConfigLoader {
       const writableRoots = requestedWritable.filter(root => !readonlyKeys.has(normalizedPath(root)));
       const roots = [...new Map([...readonlyRoots, ...writableRoots].map(root => [normalizedPath(root), root])).values()];
       const worktreeRoot = assertStoreRoot({ projectRoot: this.root, allowed_workspaces: roots, isolation: { worktree_root: raw.isolation.worktree_root } });
+      const worktreeWorkspaces = normalizeRoots(raw.isolation.worktree_workspaces ?? []);
+      if (worktreeWorkspaces.some(item => !writableRoots.some(root => isWithin(root, item)) || workspaceAccess({ allowed_workspaces: roots, writable_workspaces: writableRoots, readonly_workspaces: readonlyRoots }, item) !== "read-write")) throw new BridgeError("WORKTREE_WORKSPACE_INVALID", "强制 Worktree 的目录必须位于可读可改白名单内，且不能属于只读档。");
       for (const uri of raw.oauth.allowed_redirect_uris) {
         const url = new URL(uri);
         if (url.protocol !== "https:" || url.hash || url.username || url.password || uri.includes("*")) throw new BridgeError("REDIRECT_INVALID", "回调地址必须是无通配符、无片段、无凭据的精确 HTTPS 地址。");
@@ -267,7 +283,7 @@ export class ConfigLoader {
         pwsh_access: tierPwsh,
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
         security: Object.freeze({ blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]), history_scope: raw.security.history_scope, enable_pwsh: Boolean(tierPwsh.read_write || tierPwsh.read_only) }),
-        isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot }),
+        isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot, worktree_workspaces: Object.freeze(worktreeWorkspaces) }),
         oauth: Object.freeze({ ...raw.oauth, allowed_redirect_uris: Object.freeze(raw.oauth.allowed_redirect_uris) }),
         env: Object.freeze({ authMode: mode, adminSecret: env.ADMIN_APPROVAL_SECRET, clientId: env.OAUTH_CLIENT_ID, clientSecret: env.OAUTH_CLIENT_SECRET, staticToken: env.STATIC_BEARER_TOKEN, dshHome: expandPath(env.SESSIONS_HOME || process.env.DSH_HOME || path.join(process.env.USERPROFILE ?? os.homedir(), ".dsh")) })
       };

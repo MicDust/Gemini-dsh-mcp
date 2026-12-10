@@ -126,8 +126,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 - 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改，内含 `enable_pwsh` 与 `paths`）或 `allowed_workspaces.read_only`（只读不改，内含 `enable_pwsh` 与 `paths`），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。
 - `dsh_skill` 默认只读接入 `~/.agents/skills` 及指定白名单工作区的 `.agents/skills`，不执行脚本；`skills.user_dir` 禁止指向 `.claude/.codex/.dsh` 等禁入目录，目录联接与软链也不能绕过物理路径校验。
-- 可写目录中，有提交的 Git 仓库根目录自动使用外部 Worktree；普通目录或无提交仓库使用单文件备份后原地修改（命令执行权限由 `read_write.enable_pwsh` 与 `read_only.enable_pwsh` 分档控制）。Git 子目录与异常元数据拒绝创建编辑任务；嵌套条目按最长路径匹配，同路径只读优先。
-- 切回只读后已有任务仍可读取、审阅和收尾；移出白名单后任务保留但暂停访问，重新加入后收尾。配置热加载失败时所有编辑和命令熔断，旧快照仍可只读使用。原地 `discard` 先全量零写入预检，外部改动冲突必须人工处理或改用 `keep`；原地 `keep` 忽略 `commit_message` 并清理备份。
+- 可写目录默认原地直改，包含已提交 Git 根及子目录；同目录省略 task_id 自动复用，父子任务仍互斥。逐文件备份是 discard 唯一恢复依据，Git 私有快照仅供审阅和人工恢复，失败降级备份并提示。嵌套其他已提交仓库与异常元数据仍拒绝编辑；嵌套白名单最长匹配，同路径只读优先。
+- `isolation.git_mode: worktree` 或 `worktree_workspaces` 可对有提交的 Git 根开启外部 Worktree；子目录不得使用 Worktree。原地任务无需显式收尾，默认闲置 48 小时或总备份超 256 MiB 自动 keep 并清理备份与快照，之后不能 discard；Worktree 须显式收尾。可选配置还包括每仓库最多 10 个私有快照，超限只摘快照不丢逐文件备份。
+- 命令由两档 enable_pwsh 控制：Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本及普通/无提交可写目录用可写沙盒；注意 Windows `WRITE_RESTRICTED` 仅限制写入、不限制读取当前账户其他文件与联网，且命令自行产生的文件改动不在编辑回滚备份范围内。`workspace_list` 统一显示实际沙盒与风险边界、未收尾任务的分支/快照/备份路径与恢复状态、剩余期限以及未索引遗留托管目录提示；配置改变不转换既有活跃任务模式。
+- 切回只读后已有任务仍可读取、审阅和收尾；移出白名单后暂停访问及自动回收，重新加入后收尾。配置错误时写入、命令与回收熔断；有运行中/停止中的后台作业或任务锁被占用时不回收。原地 discard 先全量零写入预检，有外部冲突须人工处理或 keep；keep 不创建 Git 提交，忽略 commit_message 并清理双备份。
 - 询问用户是否需要：
   1. 将 `config.yaml` 中 `oauth.allow_dynamic_registration` 设为 `false`（锁死后续陌生客户端动态注册）；
   2. 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\register_autostart.ps1` 注册无窗后台自启（默认 `-Mode OnGemini` 随 `Gemini.exe` 打开自动拉起桥接、退出 10 秒后自动回收整棵进程树，通过 `HKCU\...\Run` + `conhost.exe --headless` 实现无需管理员权限、不依赖 Win11 已弃用的 `.vbs`、登录零闪屏；也可传 `-Mode Always` 常驻，同时需确保 Tailscale 客户端自身保持登录运行）。

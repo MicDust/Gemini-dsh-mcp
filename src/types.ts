@@ -57,6 +57,13 @@ export interface SkillSettings {
   readonly user_dir: string;
   readonly workspace_skills: boolean;
 }
+export interface IsolationSettings {
+  readonly git_mode: "in_place" | "worktree";
+  readonly worktree_workspaces: readonly string[];
+  readonly implicit_task_ttl_hours: number;
+  readonly max_backup_total_mb: number;
+  readonly max_git_snapshots_per_repo: number;
+}
 export interface BridgeConfig {
   readonly skills?: SkillSettings;
   readonly projectRoot: string;
@@ -71,7 +78,7 @@ export interface BridgeConfig {
     history_scope: "allowed_only" | "all";
     enable_pwsh: boolean;
   }>;
-  readonly isolation: Readonly<{ worktree_root: string; branch_prefix: string }>;
+  readonly isolation: Readonly<{ worktree_root: string; branch_prefix: string } & Partial<IsolationSettings>>;
   readonly oauth: Readonly<{
     allow_dynamic_registration: boolean;
     access_token_ttl_hours: number;

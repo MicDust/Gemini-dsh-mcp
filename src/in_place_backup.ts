@@ -4,10 +4,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { BridgeConfig } from "./types.js";
 import type { InPlaceTask } from "./worktree_manager.js";
-import { gitExecRaw, newFileHunk, probeGit } from "./worktree_manager.js";
+import { gitExecRaw, newFileHunk } from "./worktree_manager.js";
 import { assertFileAllowed, assertStoreRoot, isForbiddenWorkspacePath, isWithin, normalizedPath, PROJECT_ROOT, realPathAllowMissing, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, paginate } from "./common.js";
 import { assertDeletePath, deletePlannedNodes, MAX_REMOVED_DIRS, MAX_TASK_BACKUP_BYTES, prepareDelete, type DeleteResult } from "./safe_delete.js";
+import { assertRepoMatchesTask } from "./git_snapshot.js";
 export { MAX_DELETE_NODES, MAX_DELETE_DEPTH, MAX_TASK_BACKUP_BYTES, MAX_REMOVED_DIRS } from "./safe_delete.js";
 
 export interface BackupEntry {
@@ -150,8 +151,7 @@ export async function prepareInPlaceWrite(task: InPlaceTask, config: BridgeConfi
   if (activeRemovedDirs.some(dir => key(dir) === key(rel) || key(dir).startsWith(key(rel) + "/")) || deletedOrigFiles.some(entry => key(rel).startsWith(key(entry.path) + "/") || key(entry.path).startsWith(key(rel) + "/"))) throw new BridgeError("PATH_TYPE_SWAP", "目标路径与本任务已删除的文件或目录发生文件/目录类型互换，请先收尾当前任务。");
   let nearest = path.dirname(file);
   while (!fs.existsSync(nearest) && normalizedPath(nearest) !== normalizedPath(task.workspace)) nearest = path.dirname(nearest);
-  const git = await probeGit(nearest);
-  if (["root", "inside", "unknown"].includes(git.kind)) throw new BridgeError("GIT_ROOT_REQUIRED", "目标文件位于已提交的 Git 仓库或状态异常的 Git 目录内，禁止绕过 Git 隔离原地修改。");
+  await assertRepoMatchesTask(task, nearest);
   // Git 探测会让出执行权，读取备份前重新检查路径，避免使用过期的链接检查结果。
   assertSafeInPlaceTarget(task.workspace, filePath, config, { allowMissing: true, checkWritable: true });
   let entry = manifest.entries.find(item => key(item.path) === key(rel));
@@ -200,8 +200,7 @@ export async function executeInPlaceDelete(task: InPlaceTask, config: BridgeConf
   assertDeletePath(task.workspace, logical, fs.lstatSync(task.workspace));
   let nearest = path.dirname(logical);
   while (!lstat(nearest) && normalizedPath(nearest) !== normalizedPath(task.workspace)) nearest = path.dirname(nearest);
-  const git = await probeGit(nearest);
-  if (["root", "inside", "unknown"].includes(git.kind)) throw new BridgeError("GIT_ROOT_REQUIRED", "目标位于已提交的 Git 仓库或状态异常的 Git 目录内，禁止绕过 Git 隔离原地删除。");
+  await assertRepoMatchesTask(task, nearest);
   // 从最后一次 Git 探测返回后不再让出执行权，确保预检、备份、删除及对账顺序连续。
   checkJobs();
   assertBackupBinding(task, config);
@@ -308,11 +307,11 @@ export function deletedFileHunk(relPath: string, blobFile: string, expectedSha: 
   const hunk = lines.length ? `--- a/${relPath}\n+++ /dev/null\n@@ -1,${lines.length} +0,0 @@\n${lines.map(line => "-" + line).join("\n")}\n${text.endsWith("\n") ? "" : "\\ No newline at end of file\n"}` : "";
   return `\ndiff --git a/${relPath} b/${relPath}\ndeleted file mode 100644\n${hunk}`;
 }
-export async function reviewInPlaceTask(task: InPlaceTask, config: BridgeConfig, filePath?: string, page = 1): Promise<string> {
+export async function reviewInPlaceTask(task: InPlaceTask, config: BridgeConfig, filePath?: string, page = 1, extra?: (excluded: readonly string[]) => Promise<string>): Promise<string> {
   assertBackupBinding(task, config);
   const manifest = readManifest(task);
   const filter = filePath ? relative(task.workspace, assertFileAllowed(task.workspace, filePath, config)) : undefined;
-  const lines = [`任务 ${task.id}；模式：文件与目录备份原地修改。`];
+  const lines = [`任务 ${task.id}；模式：${task.snap ? "原地修改（Git 私有快照 + 逐文件备份）" : "文件与目录备份原地修改"}。`];
   for (const entry of manifest.entries.filter(item => !filter || key(item.path) === key(filter) || key(item.path).startsWith(key(filter) + "/"))) {
     let file: string, current: string | null;
     try { file = assertSafeInPlaceTarget(task.workspace, entry.path, config, { allowMissing: true }); current = diskHash(file); }
@@ -354,6 +353,10 @@ export async function reviewInPlaceTask(task: InPlaceTask, config: BridgeConfig,
       if (!lstat(file)) lines.push(`D ${dir}/（已删除目录）`);
     } catch { lines.push(`${dir}/：已隐藏内容（敏感规则、链接或路径安全检查未通过）。`); }
   }
+  if (extra) {
+    try { const text = await extra(manifest.entries.map(entry => entry.path)); if (text) lines.push("", text); }
+    catch { lines.push("私有快照的其他变化审阅未能完成（仓库状态、权限或处理时限），上方逐文件审阅仍有效。"); }
+  }
   return paginate(lines.join("\n"), page, `继续调用 dsh_review(task_id="${task.id}", page=${page + 1})`);
 }
 function verifiedBlob(task: InPlaceTask, entry: BackupEntry): Buffer | undefined {
@@ -366,15 +369,15 @@ function removeStore(task: InPlaceTask, config: BridgeConfig): void {
   assertBackupBinding(task, config);
   fs.rmSync(task.backupDir, { recursive: true, force: true });
 }
-export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig, action: "keep" | "discard", persist: () => void, release: () => Promise<void>, commitMessage?: string): Promise<string> {
+export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig, action: "keep" | "discard", persist: () => void, release: () => Promise<void>, commitMessage?: string, releaseSnapshot: () => Promise<void> = async () => {}): Promise<string> {
   assertBackupBinding(task, config);
   if (action === "keep") {
-    task.cleanupAction = "keep"; persist(); await release(); removeStore(task, config);
+    task.cleanupAction = "keep"; persist(); await release(); await releaseSnapshot(); removeStore(task, config);
     task.state = "kept"; persist();
-    return "原地改动已保留，备份已清理。" + (commitMessage ? "原地备份模式不涉及 Git 提交，已忽略 commit_message。" : "");
+    return "原地改动已保留，备份与私有快照已清理。" + (commitMessage ? "原地模式不创建提交，已忽略 commit_message。" : "");
   }
   if (task.cleanupAction === "discard" && !fs.existsSync(storeFile(task, "manifest.json"))) {
-    await release(); removeStore(task, config); task.state = "discarded"; persist();
+    await release(); await releaseSnapshot(); removeStore(task, config); task.state = "discarded"; persist();
     return "原地任务已完成回滚并清理残留备份。";
   }
   const manifest = readManifest(task), conflicts: string[] = [], restore: BackupEntry[] = [];
@@ -406,7 +409,7 @@ export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig,
       }
     } catch { conflicts.push(`${dirRel}/（原目录路径安全检查未通过）`); }
   }
-  if (conflicts.length) throw new BridgeError("DISCARD_CONFLICT", `检测到外部改动或不安全路径，未修改任何文件：\n${conflicts.join("\n")}\n请手工处理后重试 discard，或用 keep 保留当前文件。`);
+  if (conflicts.length) throw new BridgeError("DISCARD_CONFLICT", `检测到外部改动或不安全路径，未修改任何文件：\n${conflicts.join("\n")}\n请手工处理后重试 discard，或用 keep 保留当前文件。${task.snap ? `可对照 ${task.snap.ref} 手工恢复。` : ""}`);
   task.cleanupAction = "discard"; persist(); await release();
   for (const entry of restore) {
     try {
@@ -435,6 +438,79 @@ export async function finishInPlaceTask(task: InPlaceTask, config: BridgeConfig,
     if (!stat) fs.mkdirSync(dir, { recursive: true });
     else if (!stat.isDirectory()) throw new BridgeError("RESTORE_FAILED", `原目录恢复失败：${dirRel}，请保留备份并处理占用后重试 discard。`);
   }
-  removeStore(task, config); task.state = "discarded"; persist();
+  await releaseSnapshot(); removeStore(task, config); task.state = "discarded"; persist();
   return "已逐字节还原原文件并恢复原有空目录，删除任务新建文件并清理新建空目录与备份。";
+}
+export interface InPlaceRecoverySummary {
+  manifest_status: "ok" | "missing" | "corrupted";
+  tracked_files: number;
+  removed_dirs: number;
+  tainted_files: number;
+  conflict_count: number;
+  recovery_state: "ready" | "conflict" | "finishing_keep" | "finishing_discard" | "backup_missing" | "backup_corrupted";
+  recovery_hint?: string;
+}
+export function inspectInPlaceRecovery(task: InPlaceTask, config: BridgeConfig): InPlaceRecoverySummary {
+  const finishing = task.cleanupAction === "keep"
+    ? { recovery_state: "finishing_keep" as const, recovery_hint: "上次 keep 收尾中断，请重试 dsh_finish(action=\"keep\") 完成清理。" }
+    : task.cleanupAction === "discard"
+      ? { recovery_state: "finishing_discard" as const, recovery_hint: "上次 discard 回滚中断，请重试 dsh_finish(action=\"discard\") 完成恢复与清理。" }
+      : undefined;
+  let manifest: BackupManifest;
+  try {
+    assertBackupBinding(task, config);
+    manifest = readManifest(task);
+  } catch (error) {
+    const missing = error instanceof BridgeError && error.code === "BACKUP_MISSING";
+    return {
+      manifest_status: missing ? "missing" : "corrupted",
+      tracked_files: 0,
+      removed_dirs: 0,
+      tainted_files: 0,
+      conflict_count: 0,
+      ...(finishing ?? (missing
+        ? { recovery_state: "backup_missing" as const, recovery_hint: "任务备份清单缺失，无法安全回滚；请调用 dsh_finish(action=\"keep\") 释放任务。" }
+        : { recovery_state: "backup_corrupted" as const, recovery_hint: "备份清单或绑定校验异常，请保留备份目录并在本机人工核对。" }))
+    };
+  }
+  let tainted = 0, conflicts = 0;
+  for (const entry of manifest.entries) {
+    if (entry.tainted) tainted++;
+    try {
+      const file = assertSafeInPlaceTarget(task.workspace, entry.path, config, { allowMissing: true, checkSensitive: false });
+      const disk = diskHash(file);
+      if (disk !== (entry.original?.sha256 ?? null) && (entry.tainted || disk !== entry.current)) conflicts++;
+    } catch { conflicts++; }
+  }
+  for (const dirRel of manifest.removedDirs ?? []) {
+    try {
+      const dir = path.resolve(task.workspace, dirRel);
+      assertNoLinks(task.workspace, dir);
+      if (isForbiddenWorkspacePath(dir, config.projectRoot)) { conflicts++; continue; }
+      let current = task.workspace;
+      for (const part of path.relative(task.workspace, dir).split(path.sep).filter(Boolean)) {
+        current = path.join(current, part);
+        const st = lstat(current);
+        if (st && (!st.isDirectory() || st.isSymbolicLink())) { conflicts++; break; }
+      }
+    } catch { conflicts++; }
+  }
+  const base = {
+    manifest_status: "ok" as const,
+    tracked_files: manifest.entries.length,
+    removed_dirs: (manifest.removedDirs ?? []).length,
+    tainted_files: tainted,
+    conflict_count: conflicts
+  };
+  if (finishing) return { ...base, ...finishing };
+  if (conflicts > 0) {
+    return {
+      ...base,
+      recovery_state: "conflict",
+      recovery_hint: task.snap
+        ? "检测到外部改动或路径冲突，discard 将零写入拦截；请先调用 dsh_review 审阅，或对照备份目录与私有快照人工处理后再重试，也可用 keep 保留当前内容。"
+        : "检测到外部改动或路径冲突，discard 将零写入拦截；请先调用 dsh_review 审阅，或对照备份目录人工处理后再重试，也可用 keep 保留当前内容。"
+    };
+  }
+  return { ...base, recovery_state: "ready" };
 }
