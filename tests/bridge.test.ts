@@ -1874,6 +1874,7 @@ test("workspace_list 展示命令安全边界、统一任务恢复状态与未�
   const editReply = await api.bridge.call("dsh_edit", { workspace: root, ops: [{ kind: "write", file_path: "note.txt", content: "第一版" }] });
   assert.ok(!editReply.isError, textOf(editReply));
   const wtTask = await api.manager.create(config, wtRepo, "隔离任务");
+  assert.equal(wtTask.mode, "worktree");
   const orphanName = "inplace-00000000-0000-4000-8000-000000000001";
   fs.mkdirSync(path.join(config.isolation.worktree_root, orphanName), { recursive: true });
 

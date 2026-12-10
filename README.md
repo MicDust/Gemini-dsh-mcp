@@ -183,8 +183,8 @@ isolation:
 | 维度 | 对应版本 / 范围 | 验证方式 | 当前状态 |
 | --- | --- | --- | --- |
 | 基础桥接与真机全链路联调 | `gemini-dsh-bridge 0.1.0` / Windows 11 64-bit / Node.js `v24.15.0` / `dsh 0.1.5-rc.1` / Gemini Desktop `1.24.1` | 真实 Tailscale Funnel + OAuth 2.1 绑定 + Gemini Desktop 实测 | 历史联调已通过（见 [AGENTS.md](./AGENTS.md) 避坑记录） |
-| 两档权限、原地直改+私有快照、双模式 `delete`、本地 `.agents/skills` | 当前工作区源码与 `tests/bridge.test.ts` | TypeScript 编译 + 离线自动化测试（含真实 Windows Git、模拟 `dsh` 上下文） | 需在本机执行 `npm run build` 与 `npm test` 核验当前提交 |
-| 统一恢复视图与命令边界提示 | `workspace_list` 恢复状态/备份路径/未索引目录与 `pwsh_boundary` | 静态审查与离线测试用例已补齐 | 待本机执行 `npm run build`、`npm test` 及真机 ACL / Gemini Desktop 联调确认 |
+| 两档权限、原地直改+私有快照、双模式 `delete`、本地 `.agents/skills` | 当前工作区源码与 `tests/bridge.test.ts` | TypeScript 编译 + 离线自动化测试（含真实 Windows Git、模拟 `dsh` 上下文） | 2026-12-10 本机 `npm run build` 与 `npm test` 通过（112 项：111 通过、0 失败、1 项非管理员无文件软链跳过） |
+| 统一恢复视图与命令边界提示 | `workspace_list` 恢复状态/备份路径/未索引目录与 `pwsh_boundary` | TypeScript 编译 + 离线自动化测试 + 静态审查 | 2026-12-10 离线测试已通过；真实 Windows ACL 写入拦截与 Gemini Desktop 端到端联调待部署机实测确认 |
 
 ### 原地备份模式的已知限制
 
