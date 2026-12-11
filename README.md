@@ -93,13 +93,13 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
    ```
    点击“下一步” → 勾选风险知情框点“关联” → 在 Google 账号关联页点“同意并继续”。
 3. 浏览器会自动弹出本机中文授权确认页（“允许 Gemini 访问本机桥接？”）：打开本机 `.env` 文件，复制 `ADMIN_APPROVAL_SECRET=` 后面的 64 位字符粘贴进去，点击 **确认授权** 即可自动跳回完成绑定！
-4. **开启只读工具静默免弹窗（关键）**：绑定完成后，直接在连接器网页设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）将工具权限设为 **“始终允许（Always allow）”**，7 个声明了 `readOnlyHint: true` 的只读与轮询工具即可静默执行；后续触发 `dsh_edit`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill` 写操作确认框时，**在聊天弹窗里只点“允许一次（Allow once）”，不要在聊天弹窗点“始终允许”**（规避 Gemini 客户端把网页“始终允许”重置回“每次询问”的已知状态覆盖 Bug）。若从旧版升级工具注解，请先移除旧连接、检查清理 `https://myaccount.google.com/linkedapps` 中的同名残留记录，并在本机执行 `npm run clients:revoke -- --all` 后重新连接以刷新工具元数据缓存。
+4. **开启只读工具静默免弹窗**。在连接器网页设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）选择 **“始终允许（Always allow）”**。已启用且声明 `readOnlyHint: true` 的工具即可静默执行，全部开启时最多 8 个。触发 `dsh_edit`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill` 或 `dsh_ghost_act` 时，**在聊天确认卡片只点“允许一次（Allow once）”**，以免 Gemini 将网页设置退回“每次询问”。升级工具 Schema 或启用 Ghost 后，若 Gemini 仍使用旧工具列表，请移除旧连接，检查 `https://myaccount.google.com/linkedapps` 中的同名残留记录，本机启用注册锁时使用 `npm run clients:revoke -- --all` 解锁，再重新关联以刷新工具缓存。
 
 ---
 
 ## 暴露的 MCP 工具一览
 
-默认开启本地技能且两档命令全关时共 **8 个工具**（其中 6 个只读免弹窗、2 个写操作确认）；任一档开启 `enable_pwsh` 后共 **11 个**（后台轮询 `dsh_job` 与进程终止 `dsh_job_kill` 读写分离，其中 7 个只读免弹窗、4 个写操作确认）。关闭 `skills.enabled` 会隐藏 `dsh_skill`，相应减少 1 个。
+默认暴露 **8 个基础工具**，包含 6 个只读工具和 2 个需确认的写工具。任一档开启 `enable_pwsh` 增加 3 个命令工具。开启 `ghost.enabled` 增加只读的 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认的 `dsh_ghost_act`。最多暴露 **13 个工具**，其中 8 个只读免弹窗、5 个写操作需确认。关闭 `skills.enabled` 会隐藏 `dsh_skill`。
 
 | 工具名 | 默认启用 | 只读免确认 (`readOnlyHint`) | 说明 |
 | --- | --- | --- | --- |
@@ -114,10 +114,28 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 | `dsh_pwsh` | 否 | 否 | 按档位开关执行命令；Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本和普通/无提交可写目录用可写沙盒；Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令改动不在编辑回滚范围内；前台最多等 30 秒，超时转后台返回 `job_id` |
 | `dsh_job` | 否 | 是 | 只读列出（`list`）或轮询增量输出（`output`）仍在白名单内任务或无任务命令的后台作业（任一档位开启 `enable_pwsh` 时暴露） |
 | `dsh_job_kill` | 否 | 否 | 停止本桥接所属后台作业；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损（任一档位开启 `enable_pwsh` 时暴露） |
+| `dsh_ghost_see` | 否 | 是 | 查看本机窗口、界面元素和截图。用 `tool="ghost_schema"` 查询参数，`ghost_window` 在此入口仅列出窗口 |
+| `dsh_ghost_act` | 否 | 否 | 经确认操作已打开的桌面窗口。用 `ghost_stop` 立即中断本桥接的 Ghost 操作，`scope` 固定为 `process` |
 
 ---
 
 ## 日常配置热更新与运维
+
+### 本机桌面观察与操作（Ghost）
+
+```yaml
+ghost:
+  enabled: false
+  allow_actions: false
+  binary: "~/.agents/tools/ghost/ghost-mcp.exe"
+  call_timeout_ms: 25000
+  idle_shutdown_minutes: 10
+  max_image_kb: 1536
+```
+
+将 `enabled` 设为 `true` 后，首次观察才启动本机 Ghost。`binary` 可填写本机盘符绝对路径、`~/` 或以 `%VAR%` 开头的路径，目标须为桥接目录、托管区和工作区白名单之外的 `.exe` 文件。`call_timeout_ms` 支持 1000–40000 毫秒，`idle_shutdown_minutes` 支持 0–1440 分钟，0 表示关闭空闲回收。`max_image_kb` 支持 64–4096 KB，每次最多回传 4 张通过格式检查的截图。关闭 `enabled` 后，工具列表热更新，巡检会回收子进程。
+
+桥接启动子进程时固定 `GHOST_SHELL=off` 和 `GHOST_FOCUS_POLICY=background`，只放行约定的桌面工具。程序启动、Shell、剪贴板、浏览器及网络请求均被拒绝。桌面观察仍能看到当前账户可见的界面，截图可能包含聊天、文档或凭据，并会传到 Gemini 云端。查看敏感窗口前可设 `include_images=false`。操作超时后先调用 `dsh_ghost_see` 确认窗口状态，再决定是否重复操作。
 
 ### 本地技能（`.agents/skills`）只读加载
 

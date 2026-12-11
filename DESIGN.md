@@ -19,7 +19,7 @@
 | **写代码安全** | 笼统创建分支或子进程黑盒写入 | 默认原地直改 + 逐文件备份回滚 + Git 私有快照审阅；可选 Worktree；原地任务自动复用、过期自动保留清理 |
 | **命令执行边界** | 误以为沙盒能防一切读取 | 如实对齐 Windows `WRITE_RESTRICTED` 物理边界：**默认关闭远程命令执行（`enable_pwsh: false`）**，按需分档开启 |
 | **历史会话互通** | 不支持 | 因补丁已禁用 `session-persistence-jsonl`，`HistoryReader` 原生直读文件系统并逐帧解码 `v0~v4+` 的 `.jsonl` 与多帧 `.jsonl.zstd`（使用 Node 24 内置 `zlib.zstdDecompressSync`） |
-| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | **8 个核心工具**：只读免开任务（含 CodeGraph 代码关系检索），首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
+| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | 默认 8 个基础工具，可加 3 个命令工具及 2 个 Ghost 桌面工具。首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
 
 ---
 
@@ -143,6 +143,14 @@ oauth:
   # 可选：自定义回调正则（缺省使用内置 Google 官方精确模式，显式写 [] 关闭正则匹配）
   # allowed_redirect_uri_patterns:
   #   - "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"
+
+ghost:
+  enabled: false
+  allow_actions: false
+  binary: "~/.agents/tools/ghost/ghost-mcp.exe"
+  call_timeout_ms: 25000
+  idle_shutdown_minutes: 10
+  max_image_kb: 1536
 ```
 
 `BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
@@ -160,7 +168,7 @@ oauth:
 
 ### 4.2 命令执行（`pwsh`）的分档安全控制
 由于 Windows 自带 `WRITE_RESTRICTED` 沙盒不限制读取磁盘其他文件与联网，命令执行在 `allowed_workspaces.read_write` 与 `allowed_workspaces.read_only` 两档内各自通过 `enable_pwsh` 精细控制（任一档位为 `true` 时向 MCP 注册 `dsh_pwsh`、`dsh_job` 与 `dsh_job_kill`）：
-- **两档全关（`enable_pwsh: false`）**：默认注册 8 个代码探索、CodeGraph 关系检索、修改、Diff 审查、历史与技能查看工具（skills.enabled 关闭后减少 1 个），不开放任意命令执行。
+- **两档全关（`enable_pwsh: false`）**：默认注册 8 个基础工具（`skills.enabled` 关闭后减少 1 个）。Ghost 桌面观察与操作使用独立开关。
 - **`read_write.enable_pwsh: true`**：Worktree 副本、普通/无提交可写目录用 `workspace-write`；Git 原地任务（含 inside）无论是否传 task_id，一律另建临时 Agent 用 `read-only`，防止写入真实 `.git/hooks` 与 `.git/config`。
 - **`read_only.enable_pwsh: true`**：允许对只读档目录免建任务直接传 `workspace` 运行查看或诊断命令，全程强制使用 `read-only`（Windows `WRITE_RESTRICTED`）沙盒；已有任务热切回只读档后执行命令也会自动降级为只读沙盒。
 - 如需进一步封死命令跨目录读取，可新建专用低权限 Windows 本地账户运行桥接服务并仅授予目标目录 NTFS 权限。
@@ -187,9 +195,11 @@ oauth:
 
 ---
 
-## 5. 精简高效的 MCP 工具契约（8 个核心工具 + 3 个可选命令工具）
+## 5. MCP 工具契约
 
-为适配 Gemini 云端模型特点与自定义连接器只读静默授权机制，去掉所有嵌套联合类型数组，全部采用**扁平字段 + 显式 MCP `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）+ 96KB 单次响应上限 + 自动任务管理**：只读探索与后台轮询工具统一声明 `readOnlyHint: true, destructiveHint: false`，修改、收尾、命令执行与进程终止工具统一声明 `readOnlyHint: false, destructiveHint: true`。
+默认 8 个基础工具。任一档启用 `enable_pwsh` 增加 3 个命令工具，`ghost.enabled` 增加 1 个只读桌面工具，同时启用 `ghost.allow_actions` 再增加 1 个桌面交互工具。全部开启时共 13 个工具，最多 8 个只读免弹窗、5 个写操作需确认。
+
+每个工具声明 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint`。只读观察与后台轮询声明 `readOnlyHint: true, destructiveHint: false`，修改、收尾、命令、进程终止和桌面操作声明 `readOnlyHint: false, destructiveHint: true`。文本响应上限为 96KB，Ghost 截图独立按解码后的字节数和张数限制。工具 Schema 变更后需重新绑定 Gemini 以刷新缓存，聊天写操作卡片只点“允许一次”。
 
 ### 核心工具（默认 8 个，skills.enabled 可隐藏技能工具）
 
@@ -232,7 +242,7 @@ oauth:
 8. `dsh_codegraph(workspace: string, query: string, max_files: number = 12)`（只读）
    - 仅在白名单工作区边界内向上查找 `.codegraph/` 索引目录（拒绝越界向上读取父目录索引），优先直接由 Node 拉起 `@colbymchenry/codegraph` 的 `npm-shim.js`（或 `CODEGRAPH_BIN` / 可执行文件，全程 `shell: false` 防参数注入），执行 `--no-color explore` 返回相关符号源码与调用链，过滤输出中可能命中的敏感文件片段并统一经 96KB 截断与脱敏。不加锁、不阻塞其他任务。
 
-### 可选命令工具（3 个，任一档位 `enable_pwsh: true` 时注册；技能默认开启时总计 11 个）
+### 可选命令工具（任一档位 `enable_pwsh: true` 时增加 3 个）
 
 9. `dsh_pwsh(command: string, description: string, task_id?: string, workspace?: string, workdir_rel?: string, timeout_ms: number = 30000, run_in_background: boolean = false)`（命令执行，`readOnlyHint: false, openWorldHint: true`）
    - 至少提供 task_id 或 workspace，按目标档位 enable_pwsh 放行，配置损坏先熔断。Git 原地任务及免任务 root/inside 一律 read-only；Worktree 副本及 none/unborn 可写档用 workspace-write；只读档强制只读，unknown 拒绝。后台启动，前台最多等 30 秒，未结束返回 job_id；临时后台句柄上限 16 个，淘汰已结束会话。
@@ -240,6 +250,15 @@ oauth:
    - 从 `activeJobSources` 统一只读查询任务句柄与无任务后台命令句柄，只显示仍在白名单内的工作区作业；与进程终止分离，使 Gemini 在“始终允许”下轮询异步输出免弹窗。
 11. `dsh_job_kill(job_id: string)`（进程终止止损，`readOnlyHint: false`）
    - 停止本桥接所属的活跃后台作业，不受目录移出白名单或 `config.yaml` 热加载失败写熔断限制。
+
+### 可选 Ghost 桌面工具
+
+12. `dsh_ghost_see(tool, arguments_json?, include_images = true)`。`ghost_schema` 根据首次握手缓存的清单在桥接端生成参数摘要。13 个原生观察工具须实际声明 `readOnlyHint: true`，`ghost_window` 列表特例只传入规范化后的 `op: "list"` 和可选的 `include_hidden`。
+13. `dsh_ghost_act(tool, arguments_json?, description, include_images = true)`。桌面动作单并发且从不自动重试，热配置损坏时与文件写入、命令执行一起熔断。`ghost_stop` 只作用于本桥接子进程，绕过动作队列和写熔断。开关关闭后，新的 HTTP 工具注册会隐藏该入口，桥接内部仍可停止尚在运行的子进程。
+
+`ghost_policy.ts` 限制工具白名单、递归拒绝危险参数键，并按工具实际 Schema 检查参数。Shell、启动程序、剪贴板、浏览器及网络调用均禁止。`ghost_client.ts` 在首次调用时通过 SDK stdio 启动已校验物理路径的本机 `.exe`，固定 `GHOST_SHELL=off` 与 `GHOST_FOCUS_POLICY=background`，排空 stderr 并在每次启动时检查二进制路径。只读最多双并发，普通请求最多在途和排队合计 8 个。只有只读请求在发送前断开连接才自动重连一次。巡检每 15 秒检查开关、文件指纹和闲置时限，关闭时会回收子进程。`call_timeout_ms` 可设为 1000–40000，`idle_shutdown_minutes` 可设为 0–1440，0 关闭空闲回收。
+
+截图可包含本机隐私内容，启用图片时会随工具回包传到 Gemini。桥接校验 PNG、JPEG、WebP 魔数，每次最多 4 张，累计解码上限由 `max_image_kb`（64–4096 KB）控制。审计留存工具名、参数键名、字节数和输出统计，排除输入值、确认描述、截图正文和子进程 stderr。
 
 ---
 
@@ -258,7 +277,7 @@ gemini-dsh-bridge\
 ├── tsconfig.test.json         # 测试编译配置
 ├── .env.example               # 端口与鉴权环境变量模板
 ├── .gitignore                 # 忽略 .env、data/、logs/、dist/、dist-test/、node_modules/
-├── config.yaml                # read_write / read_only 两档白名单、敏感规则、OAuth 安全策略（热加载）
+├── config.yaml                # 两档白名单、敏感规则、OAuth 策略和 Ghost 开关，均支持热加载
 ├── config/
 │   └── bridge.patch.yml       # dsh 补丁：禁用全部 LLM/Web/Telemetry/Persistence/Tool-Jobs，挂载 ../dist/plugin.js
 ├── src/
@@ -274,7 +293,9 @@ gemini-dsh-bridge\
 │   ├── process_runner.ts      # 异步子进程的原始字节输入输出、超时及输出上限
 │   ├── in_place_backup.ts     # 文件备份、目录恢复、删除对账、差异审阅和冲突回滚
 │   ├── safe_delete.ts         # 双模式共用的子树预检、节点即时重检与自底向上删除
-│   ├── tool_bridge.ts         # 8(+3) 个 MCP 工具编排、只读/写注解元数据、结构化错误码映射、96KB 分页截断、分键并发锁与超时转后台
+│   ├── tool_bridge.ts         # MCP 工具编排、只读和写注解、结构化错误映射
+│   ├── ghost_policy.ts        # Ghost 工具路由、参数策略、输出清洗与 Schema 摘要
+│   ├── ghost_client.ts        # Ghost stdio 握手、并发、超时和进程回收
 │   ├── codegraph_reader.ts    # 本机 CodeGraph 只读索引检索、白名单边界校验、无 Shell 调用与敏感片段过滤
 │   ├── skill_reader.ts        # .agents/skills 只读发现、正文与附属文本读取、路径守卫
 │   ├── history_reader.ts      # 文件系统直读 + Node 24 zlib zstd 逐帧解码（v0~v4+）历史读取与脱敏

@@ -2,6 +2,8 @@
 import path from "node:path";
 import { createRequire } from "node:module";
 import { zstdDecompressSync } from "node:zlib";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { DshContext } from "./types.js";
@@ -18,6 +20,8 @@ export interface McpSdkCompatOptions {
   readSdkVersion?: () => string;
   McpServerCtor?: unknown;
   TransportCtor?: unknown;
+  ClientCtor?: unknown;
+  StdioClientTransportCtor?: unknown;
 }
 
 export interface DshCompatOptions {
@@ -116,8 +120,12 @@ export function assertMcpSdkCompatibility(options: McpSdkCompatOptions = {}): vo
 
   const ServerCtor: unknown = options.McpServerCtor ?? McpServer;
   const TransportCtor: unknown = options.TransportCtor ?? StreamableHTTPServerTransport;
+  const ClientCtor: unknown = options.ClientCtor ?? Client;
+  const StdioCtor: unknown = options.StdioClientTransportCtor ?? StdioClientTransport;
   const serverProto = typeof ServerCtor === "function" ? (ServerCtor as { prototype?: Record<string, unknown> }).prototype : undefined;
   const transportProto = typeof TransportCtor === "function" ? (TransportCtor as { prototype?: Record<string, unknown> }).prototype : undefined;
+  const clientProto = typeof ClientCtor === "function" ? (ClientCtor as { prototype?: Record<string, unknown> }).prototype : undefined;
+  const stdioProto = typeof StdioCtor === "function" ? (StdioCtor as { prototype?: Record<string, unknown> }).prototype : undefined;
 
   if (
     typeof ServerCtor !== "function"
@@ -125,6 +133,8 @@ export function assertMcpSdkCompatibility(options: McpSdkCompatOptions = {}): vo
     || typeof serverProto?.connect !== "function"
     || typeof TransportCtor !== "function"
     || typeof transportProto?.handleRequest !== "function"
+    || ["connect", "listTools", "callTool", "close"].some(method => typeof clientProto?.[method] !== "function")
+    || ["start", "close"].some(method => typeof stdioProto?.[method] !== "function")
   ) {
     throw new BridgeError("COMPAT_SDK_CONTRACT", "@modelcontextprotocol/sdk 核心导出接口与当前桥接不匹配，请检查依赖版本。");
   }

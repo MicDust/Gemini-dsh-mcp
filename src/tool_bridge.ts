@@ -2,8 +2,8 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolReply } from "./types.js";
-import { assertFileAllowed, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
+import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolContentBlock, ToolReply } from "./types.js";
+import { assertFileAllowed, ghostSettings, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
 import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
 import { executeWorktreeDelete, gitExec, probeGit, WorktreeManager } from "./worktree_manager.js";
 import { assertSafeInPlaceTarget, executeInPlaceDelete, inspectInPlaceRecovery, prepareInPlaceWrite } from "./in_place_backup.js";
@@ -14,9 +14,12 @@ import { listSkills, loadSkill, readSkillFile } from "./skill_reader.js";
 import { exploreCodegraph } from "./codegraph_reader.js";
 import { assertRepoMatchesTask } from "./git_snapshot.js";
 import { planReap } from "./task_reaper.js";
+import { GhostClient } from "./ghost_client.js";
+import { GHOST_ACT_TOOLS, GHOST_SEE_ENUM, parseGhostArguments, resolveGhostCall } from "./ghost_policy.js";
 
 const LOCK_WAIT_MS = 8_000;
 const BATCH_TIME_BUDGET_MS = 25_000;
+type ExecuteResult = string | { content: ToolContentBlock[]; auditExtra?: Record<string, string | number | boolean> };
 const workspace = z.string().min(1).max(4096), taskId = z.string().uuid();
 const inspectOp = z.object({ kind: z.enum(["glob", "grep", "read"]), pattern: z.string().max(4096).optional(), file_path: z.string().max(4096).optional(), include: z.string().max(1024).optional(), offset: z.number().int().positive().optional(), limit: z.number().int().positive().max(10000).optional() }).strict();
 const editOp = z.object({ kind: z.enum(["edit", "write", "delete"]), file_path: z.string().min(1).max(4096), old_string: z.string().optional(), new_string: z.string().optional(), content: z.string().optional(), replace_all: z.boolean().optional(), recursive: z.boolean().optional() }).strict();
@@ -42,7 +45,18 @@ export const toolShapes = {
   dsh_history: { action: z.enum(["list", "read"]), session_id: z.string().max(512).optional(), workspace_filter: workspace.optional(), limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().nonnegative().default(0) },
   dsh_pwsh: { workspace: workspace.optional(), task_id: taskId.optional(), command: z.string().min(1).max(65536), description: z.string().min(1).max(512), workdir_rel: z.string().max(4096).optional(), timeout_ms: z.number().int().min(1).max(30000).default(30000), run_in_background: z.boolean().default(false) },
   dsh_job: { action: z.enum(["list", "output"]), job_id: z.string().max(256).optional(), wait_ms: z.number().int().min(0).max(30000).default(5000) },
-  dsh_job_kill: { job_id: z.string().min(1).max(256) }
+  dsh_job_kill: { job_id: z.string().min(1).max(256) },
+  dsh_ghost_see: {
+    tool: z.enum(GHOST_SEE_ENUM),
+    arguments_json: z.string().max(16384).optional(),
+    include_images: z.boolean().default(true)
+  },
+  dsh_ghost_act: {
+    tool: z.enum(GHOST_ACT_TOOLS),
+    arguments_json: z.string().max(16384).optional(),
+    description: z.string().min(1).max(256),
+    include_images: z.boolean().default(true)
+  }
 } satisfies Record<string, z.ZodRawShape>;
 export type ToolName = keyof typeof toolShapes;
 const PWSH_TOOLS: ReadonlySet<ToolName> = new Set(["dsh_pwsh", "dsh_job", "dsh_job_kill"]);
@@ -64,7 +78,9 @@ export const toolAnnotations: Record<ToolName, BridgeToolAnnotations> = {
   dsh_history: READ_ONLY_ANNOTATIONS,
   dsh_pwsh: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
   dsh_job: READ_ONLY_ANNOTATIONS,
-  dsh_job_kill: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false })
+  dsh_job_kill: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }),
+  dsh_ghost_see: READ_ONLY_ANNOTATIONS,
+  dsh_ghost_act: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false })
 };
 export const descriptions: Record<ToolName, string> = {
   dsh_skill: "只读列出、搜索或按需加载本机 ~/.agents/skills（及指定工作区 .agents/skills）中的技能说明与附属参考文件；不修改技能库，也不直接执行脚本。",
@@ -77,7 +93,9 @@ export const descriptions: Record<ToolName, string> = {
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
   dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看输出或用 dsh_job_kill 停止。",
   dsh_job: "只读查看仍在白名单内的本桥接任务或无任务命令后台进程列表与增量输出；不终止进程。",
-  dsh_job_kill: "停止本桥接所属的后台命令进程；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。"
+  dsh_job_kill: "停止本桥接所属的后台命令进程；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。",
+  dsh_ghost_see: "只读查看本机窗口、界面元素和截图。先用 dsh_ghost_see(tool=\"ghost_schema\") 查看参数名，再通过 arguments_json 传入 JSON 对象。ghost_window 在此入口只列出窗口。若无需把截图传回 Gemini，可设 include_images=false。",
+  dsh_ghost_act: "经人工确认后操作本机桌面。先用 dsh_ghost_see(tool=\"ghost_schema\") 查看参数名。ghost_window 可聚焦、锚定或修改已打开的窗口，不能启动程序。ghost_stop 可立即中断本桥接的 Ghost 操作，scope 固定为 process。"
 };
 // 优先按 dsh 结构化错误码翻译为清晰中文建议，仅对无结构化码的参数校验报错做受限文本兜底；严禁透传原始含路径报错。
 export function mapDshToolError(error: { message: string; info?: { name?: string; code?: string } }): BridgeError {
@@ -169,14 +187,30 @@ export class ToolBridge {
   private reaping?: Promise<void>;
   private lastReapAt = 0;
   private readonly shutdownController = new AbortController();
-  constructor(private readonly ctx: DshContext, readonly manager: WorktreeManager, private readonly getConfig: ConfigProvider, private readonly configError: () => string | undefined = () => undefined) {
+  private readonly ghost: GhostClient;
+  constructor(
+    private readonly ctx: DshContext,
+    readonly manager: WorktreeManager,
+    private readonly getConfig: ConfigProvider,
+    private readonly configError: () => string | undefined = () => undefined,
+    options?: { ghost?: GhostClient }
+  ) {
     this.audit = new AuditLogger(path.join(getConfig().projectRoot, "logs", "audit.jsonl"));
+    this.ghost = options?.ghost ?? new GhostClient(getConfig, { onEvent: (event, { code, elapsedMs, reason, serverVersion }) => {
+      this.audit.record(event, {}, elapsedMs, code, {
+        ...(reason === undefined ? {} : { reason }),
+        ...(serverVersion === undefined ? {} : { server_version: redact(capOutput(serverVersion)) })
+      });
+    } });
   }
   toolNames(config = this.getConfig()): ToolName[] {
     const pwsh = pwshAccess(config);
     const pwshAny = pwsh.read_write || pwsh.read_only;
+    const ghost = ghostSettings(config);
     return (Object.keys(toolShapes) as ToolName[]).filter(name =>
-      (pwshAny || !PWSH_TOOLS.has(name)) && (name !== "dsh_skill" || skillSettings(config).enabled));
+      (pwshAny || !PWSH_TOOLS.has(name)) && (name !== "dsh_skill" || skillSettings(config).enabled)
+      && (name !== "dsh_ghost_see" || ghost.enabled)
+      && (name !== "dsh_ghost_act" || (ghost.enabled && ghost.allow_actions)));
   }
   private signal(timeoutMs: number): AbortSignal { return AbortSignal.any([this.shutdownController.signal, AbortSignal.timeout(timeoutMs)]); }
   private unwrap(result: DshToolResult): DshToolResult & { isError: false } {
@@ -249,8 +283,23 @@ export class ToolBridge {
       if (!retained) await cmdEntry.handle.dispose();
     }
   }
-  private async execute(config: BridgeConfig, name: ToolName, raw: Record<string, unknown>): Promise<string> {
-    if ((name === "dsh_edit" || name === "dsh_pwsh") && this.configError()) throw new BridgeError("CONFIG_STALE_WRITE_BLOCKED", "当前 config.yaml 热加载失败，服务正沿用旧配置快照；为防权限与预期不符，已暂停所有写入与命令操作，请修正 config.yaml 后重试。");
+  private assertFreshForWrite(): void {
+    if (this.configError()) throw new BridgeError("CONFIG_STALE_WRITE_BLOCKED", "当前 config.yaml 热加载失败，服务正沿用旧配置快照；为防权限与预期不符，已暂停所有写入与命令操作，请修正 config.yaml 后重试。");
+  }
+  private async execute(config: BridgeConfig, name: ToolName, raw: Record<string, unknown>): Promise<ExecuteResult> {
+    if (name === "dsh_edit" || name === "dsh_pwsh") this.assertFreshForWrite();
+    if (name === "dsh_ghost_see" || name === "dsh_ghost_act") {
+      const tool = String(raw.tool), stopping = name === "dsh_ghost_act" && tool === "ghost_stop";
+      const action = name === "dsh_ghost_act" && !stopping;
+      const settings = ghostSettings(config);
+      if (action) this.assertFreshForWrite();
+      if (!stopping && !settings.enabled) throw new BridgeError("GHOST_DISABLED", "Ghost 桌面工具当前未启用。");
+      if (action && !settings.allow_actions) throw new BridgeError("GHOST_ACT_DISABLED", "Ghost 桌面交互当前未启用。");
+      const call = resolveGhostCall(name, tool, parseGhostArguments(raw.arguments_json as string | undefined, tool));
+      // 排队或握手期间配置可能已失效，真正发送动作之前再核对一次。
+      const checkWrite = action ? () => { this.getConfig(); this.assertFreshForWrite(); } : undefined;
+      return this.ghost.call(call, raw.include_images === true, checkWrite);
+    }
     const pwsh = pwshAccess(config);
     if (PWSH_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only)) throw new BridgeError("PWSH_DISABLED", "远程命令执行已关闭；如需启用请在 config.yaml 对应档位将 enable_pwsh 设为 true。");
     if (name === "dsh_skill") {
@@ -536,6 +585,7 @@ export class ToolBridge {
   }
   async call(name: string, raw: Record<string, unknown>): Promise<ToolReply> {
     const start = performance.now(); let code = "OK", reply: ToolReply;
+    let auditExtra: Record<string, string | number | boolean> | undefined;
     try {
       if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，请稍后重连。");
       if (!Object.hasOwn(toolShapes, name)) throw new BridgeError("TOOL_UNKNOWN", "工具不存在。");
@@ -545,18 +595,31 @@ export class ToolBridge {
         if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，已取消尚未开始的工具调用。");
         return this.execute(this.getConfig(), tool, checked);
       };
-      const reservation = this.reserveLocks(this.getConfig(), tool, checked);
-      const running = this.locks.runAll(reservation.keys, operation, LOCK_WAIT_MS);
+      const ghost = tool === "dsh_ghost_see" || tool === "dsh_ghost_act";
+      const reservation = ghost ? undefined : this.reserveLocks(this.getConfig(), tool, checked);
+      const running = reservation ? this.locks.runAll(reservation.keys, operation, LOCK_WAIT_MS) : operation();
       this.inFlight.add(running);
-      let text: string;
-      try { text = await running; } finally { this.inFlight.delete(running); reservation.release(); }
-      reply = { content: [{ type: "text", text: capOutput(redact(text)) }] };
+      let result: ExecuteResult;
+      try { result = await running; } finally { this.inFlight.delete(running); reservation?.release(); }
+      if (typeof result === "string") reply = { content: [{ type: "text", text: capOutput(redact(result)) }] };
+      else {
+        reply = { content: result.content };
+        auditExtra = result.auditExtra;
+      }
     } catch (error) {
       code = error instanceof z.ZodError ? "ARGUMENT_INVALID" : errorCode(error);
       reply = { isError: true, content: [{ type: "text", text: capOutput(redact(error instanceof z.ZodError ? "参数类型、数量或字段不符合工具契约，请检查必填字段；不允许额外的权限提升字段。" : `${code}：${errorText(error)}`)) }] };
     }
-    try { this.audit.record(name, raw, Math.round(performance.now() - start), code); }
-    catch { return { isError: true, content: [{ type: "text", text: capOutput((reply.content[0]?.text || "") + "\n审计日志写入失败；操作可能已经生效，请检查磁盘权限并审阅任务状态，避免盲目重试。") }] }; }
+    try {
+      const args = name === "dsh_ghost_see" || name === "dsh_ghost_act"
+        ? { tool: raw.tool, include_images: raw.include_images, arguments_json: raw.arguments_json } : raw;
+      this.audit.record(name, args, Math.round(performance.now() - start), code, auditExtra);
+    } catch {
+      const first = reply.content.find(block => block.type === "text");
+      const text = first?.type === "text" ? first.text : "";
+      const warning = "审计日志写入失败；操作可能已经生效，请检查磁盘权限并审阅当前状态，避免盲目重试。";
+      return { isError: true, content: [{ type: "text", text: capOutput(text ? warning + "\n" + text : warning) }] };
+    }
     if ((name === "dsh_edit" || name === "dsh_finish") && Date.now() - this.lastReapAt >= 60_000) await this.reapIdleTasks().catch(() => console.warn("自动回收未能完成，保留任务供下次重试。"));
     return reply;
   }
@@ -602,6 +665,17 @@ export class ToolBridge {
     this.reaping = run();
     try { await this.reaping; } finally { this.reaping = undefined; }
   }
-  stopAccepting(): void { this.closing = true; this.shutdownController.abort(new Error("桥接服务正在关闭。")); }
-  async dispose(): Promise<void> { this.stopAccepting(); await Promise.allSettled([...this.inFlight, ...(this.reaping ? [this.reaping] : [])]); await this.manager.dispose(); }
+  stopAccepting(): void {
+    this.closing = true;
+    this.shutdownController.abort(new Error("桥接服务正在关闭。"));
+    this.ghost.stopAccepting();
+  }
+  async dispose(): Promise<void> {
+    this.stopAccepting();
+    try { await this.ghost.close("dispose"); }
+    finally {
+      await Promise.allSettled([...this.inFlight, ...(this.reaping ? [this.reaping] : [])]);
+      await this.manager.dispose();
+    }
+  }
 }

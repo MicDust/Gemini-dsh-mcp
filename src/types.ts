@@ -64,8 +64,17 @@ export interface IsolationSettings {
   readonly max_backup_total_mb: number;
   readonly max_git_snapshots_per_repo: number;
 }
+export interface GhostSettings {
+  readonly enabled: boolean;
+  readonly allow_actions: boolean;
+  readonly binary: string;
+  readonly call_timeout_ms: number;
+  readonly idle_shutdown_minutes: number;
+  readonly max_image_kb: number;
+}
 export interface BridgeConfig {
   readonly skills?: SkillSettings;
+  readonly ghost?: GhostSettings;
   readonly projectRoot: string;
   readonly configPath: string;
   readonly server: Readonly<{ host: string; port: number; public_base_url: string }>;
@@ -98,7 +107,10 @@ export interface BridgeConfig {
   }>;
 }
 export type ConfigProvider = () => BridgeConfig;
-export interface ToolReply { content: Array<{ type: "text"; text: string }>; isError?: boolean }
+export type ToolContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+export interface ToolReply { content: ToolContentBlock[]; isError?: boolean }
 export interface BridgeToolAnnotations {
   readonly readOnlyHint: boolean;
   readonly destructiveHint: boolean;

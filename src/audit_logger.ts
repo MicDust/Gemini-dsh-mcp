@@ -4,6 +4,21 @@ import { redact } from "./common.js";
 
 export function summarizeArguments(args: Record<string, unknown>): Record<string, unknown> {
   const summary: Record<string, unknown> = {};
+  if (typeof args.tool === "string" && /^ghost_[a-z_]{1,35}$/.test(args.tool)) summary.tool = args.tool;
+  if (typeof args.include_images === "boolean") summary.include_images = args.include_images;
+  if (typeof args.arguments_json === "string") {
+    const bytes = Buffer.byteLength(args.arguments_json);
+    summary.ghost_args_bytes = bytes;
+    if (bytes <= 16384) {
+      try {
+        const parsed: unknown = JSON.parse(args.arguments_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          summary.ghost_arg_keys = Object.keys(parsed).filter(key => /^[A-Za-z0-9_]{1,40}$/.test(key)).slice(0, 16);
+        }
+      } catch { /* 无效 JSON 只保留字节数。 */ }
+    }
+    return summary;
+  }
   for (const key of ["workspace", "task_id", "job_id", "action", "name", "session_id", "file_path", "page", "offset", "limit"]) if (args[key] !== undefined) summary[key] = args[key];
   if (Array.isArray(args.ops)) summary.ops = args.ops.map(value => {
     const op = value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -13,8 +28,8 @@ export function summarizeArguments(args: Record<string, unknown>): Record<string
 }
 export class AuditLogger {
   constructor(private readonly file: string) {}
-  record(tool: string, args: Record<string, unknown>, elapsedMs: number, code: string): void {
+  record(tool: string, args: Record<string, unknown>, elapsedMs: number, code: string, extra?: Record<string, string | number | boolean>): void {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.appendFileSync(this.file, JSON.stringify({ time: new Date().toISOString(), tool, elapsed_ms: elapsedMs, code, parameters: summarizeArguments(args) }) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.appendFileSync(this.file, JSON.stringify({ ...extra, time: new Date().toISOString(), tool, elapsed_ms: elapsedMs, code, parameters: summarizeArguments(args) }) + "\n", { encoding: "utf8", mode: 0o600 });
   }
 }

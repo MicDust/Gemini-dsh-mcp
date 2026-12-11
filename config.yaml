@@ -41,3 +41,13 @@ oauth:
   # 如 Google 未来调整动态回调格式，可在此显式配置（须为 ^https://.../...$ 安全正则，写 [] 可完全关闭正则匹配）：
   # allowed_redirect_uri_patterns:
   #   - "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"
+
+# 本机 Ghost 桌面观察与交互默认关闭。启用观察后，仍需单独启用人工确认的桌面交互。
+# 可执行文件须放在桥接目录、托管区和所有白名单工作区之外。
+ghost:
+  enabled: false
+  allow_actions: false
+  binary: "~/.agents/tools/ghost/ghost-mcp.exe"
+  call_timeout_ms: 25000
+  idle_shutdown_minutes: 10 # 设为 0 时关闭空闲回收。
+  max_image_kb: 1536 # 单次回复保留的截图总大小，按解码后的字节计算。

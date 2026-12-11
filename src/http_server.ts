@@ -117,8 +117,8 @@ export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBri
             for (const name of bridge.toolNames(snapshot)) {
               const shape: ZodRawShape = toolShapes[name];
               mcp.registerTool(name, { description: descriptions[name], inputSchema: shape, annotations: toolAnnotations[name] }, async args => {
-                const reply = await bridge.call(name, args as Record<string, unknown>);
-                return { content: reply.content, isError: reply.isError };
+                const { content, isError } = await bridge.call(name, args as Record<string, unknown>);
+                return { content, isError };
               });
             }
             await mcp.connect(transport);

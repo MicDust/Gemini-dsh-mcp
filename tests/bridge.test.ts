@@ -6,8 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, createHash, randomUUID } from "node:crypto";
 import { zstdCompressSync } from "node:zlib";
-import type { AgentHandle, BridgeConfig, DshAgent, DshContext, DshToolResult, JobSnapshot } from "../src/types.js";
-import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { AgentHandle, BridgeConfig, DshAgent, DshContext, DshToolResult, GhostSettings, JobSnapshot, ToolReply } from "../src/types.js";
+import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, ghostSettings, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, skillSettings, validateGhostBinaryPath, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
 import { listSkills, loadSkill, readSkillFile, MAX_SKILL_MD_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_ATTACHMENTS } from "../src/skill_reader.js";
 import { KeyedQueue, MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
 import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/worktree_manager.js";
@@ -24,6 +26,8 @@ import { summarizeArguments } from "../src/audit_logger.js";
 import { GitSnapshot, type SnapshotPort } from "../src/git_snapshot.js";
 import { planReap } from "../src/task_reaper.js";
 import { runFileProcess } from "../src/process_runner.js";
+import { GhostClient } from "../src/ghost_client.js";
+import { assertGhostToolContract, GHOST_ACT_TOOLS, GHOST_DENIED_TOOLS, GHOST_SEE_ENUM, GHOST_SEE_TOOLS_NATIVE, parseGhostArguments, resolveGhostCall, sanitizeGhostResult } from "../src/ghost_policy.js";
 
 const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const secret = () => randomBytes(32).toString("hex");
@@ -124,7 +128,7 @@ function services(config: BridgeConfig, configError: () => string | undefined = 
   const bridge = new ToolBridge(mock.ctx, manager, () => current, configError);
   return { mock, manager, bridge, getConfig: () => current, update: (next: BridgeConfig) => { current = next; } };
 }
-function textOf(reply: { content: Array<{ text: string }> }): string { return reply.content.map(block => block.text).join("\n"); }
+function textOf(reply: ToolReply): string { return reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"); }
 function skillFixture(t: TestContext) {
   const directory = temporary(t), base = configFor(directory), userDir = path.join(directory, "user-agents", "skills");
   fs.mkdirSync(userDir, { recursive: true });
@@ -1970,6 +1974,8 @@ test("本机与标准默认 config.yaml 零告警加载，兼容旧版配置并�
   const localSnap = localLoader.getConfigSnapshot();
   assert.equal(localLoader.lastError(), undefined);
   assert.deepEqual(localWarnings, []);
+  assert.equal(typeof ghostSettings(localSnap).enabled, "boolean");
+  assert.equal(typeof ghostSettings(localSnap).allow_actions, "boolean");
   assert.equal(localSnap.oauth.access_token_ttl_hours, 4);
   assert.equal(localSnap.oauth.refresh_token_ttl_days, 30);
   assert.equal(localSnap.oauth.lock_registration_after_bind, true);
@@ -2016,6 +2022,8 @@ test("本机与标准默认 config.yaml 零告警加载，兼容旧版配置并�
   assert.equal(defaultSnap.oauth.unactivated_client_ttl_minutes, 15);
   assert.deepEqual([...defaultSnap.oauth.allowed_redirect_uri_patterns], [...DEFAULT_REDIRECT_URI_PATTERNS]);
   assert.deepEqual(defaultSnap.pwsh_access, { read_write: false, read_only: false });
+  assert.equal(ghostSettings(defaultSnap).enabled, false);
+  assert.equal(ghostSettings(defaultSnap).allow_actions, false);
 
   // 旧版配置缺省新增 OAuth 字段、且带 access_token_ttl_hours: 720 与旧 security.enable_pwsh 应兼容加载且告警不重复刷屏。
   const legacyRoot = path.join(directory, "legacy");
@@ -2502,8 +2510,8 @@ test("MCP 工具只读注解契约完备，dsh_job 与 dsh_job_kill 读写分离
   const allNames = Object.keys(toolShapes) as ToolName[];
   const readOnlyNames = allNames.filter(name => toolAnnotations[name].readOnlyHint);
   const writeNames = allNames.filter(name => !toolAnnotations[name].readOnlyHint);
-  assert.deepEqual(readOnlyNames.sort(), ["dsh_codegraph", "dsh_history", "dsh_inspect", "dsh_job", "dsh_review", "dsh_skill", "workspace_list"]);
-  assert.deepEqual(writeNames.sort(), ["dsh_edit", "dsh_finish", "dsh_job_kill", "dsh_pwsh"]);
+  assert.deepEqual(readOnlyNames.sort(), ["dsh_codegraph", "dsh_ghost_see", "dsh_history", "dsh_inspect", "dsh_job", "dsh_review", "dsh_skill", "workspace_list"]);
+  assert.deepEqual(writeNames.sort(), ["dsh_edit", "dsh_finish", "dsh_ghost_act", "dsh_job_kill", "dsh_pwsh"]);
   for (const name of allNames) {
     const meta = toolAnnotations[name];
     assert.ok(Object.isFrozen(meta), `${name} 注解对象应为不可变`);
@@ -2531,4 +2539,385 @@ test("MCP 工具只读注解契约完备，dsh_job 与 dsh_job_kill 读写分离
   assert.equal(job.status, "killed");
   assert.deepEqual(summarizeArguments({ job_id: job.id, command: "私密命令" }), { job_id: job.id });
   await api.bridge.dispose();
+});
+
+test("Ghost 默认值冻结，关闭时零告警，开启时校验配置并延后报告缺失安装", { skip: process.platform !== "win32" }, async t => {
+  const directory = temporary(t), base = configFor(directory);
+  const defaults = ghostSettings(base, { USERPROFILE: directory });
+  assert.ok(Object.isFrozen(defaults));
+  assert.deepEqual(defaults, {
+    enabled: false, allow_actions: false, binary: path.join(directory, ".agents", "tools", "ghost", "ghost-mcp.exe"),
+    call_timeout_ms: 25_000, idle_shutdown_minutes: 10, max_image_kb: 1536
+  });
+  assert.strictEqual(ghostSettings({ ...base, ghost: defaults }), defaults);
+  const binary = path.join(directory, "install", "missing.exe");
+  const raw = configYaml(base, "  read_write: []\n  read_only: []");
+  loaderFixture(base, "  read_write: []\n  read_only: []");
+  for (const invalid of [
+    { GHOST_SHELL: "on" }, { GHOST_FOCUS_POLICY: "foreground" }, { call_timeout_ms: 999 },
+    { call_timeout_ms: 40_001 }, { idle_shutdown_minutes: -1 }, { idle_shutdown_minutes: 1441 },
+    { max_image_kb: 63 }, { max_image_kb: 4097 }, { allow_actions: "true" }
+  ]) {
+    fs.writeFileSync(base.configPath, raw + "ghost: " + JSON.stringify(invalid));
+    assert.throws(() => new ConfigLoader(base.projectRoot).getConfigSnapshot());
+  }
+  const warnings: string[] = [], loader = new ConfigLoader(base.projectRoot, warning => warnings.push(warning));
+  fs.writeFileSync(base.configPath, raw + "ghost: " + JSON.stringify({ enabled: false, binary }));
+  assert.equal(loader.getConfigSnapshot().ghost?.enabled, false);
+  assert.deepEqual(warnings, []);
+  fs.writeFileSync(base.configPath, raw + "ghost: " + JSON.stringify({ enabled: true, binary }));
+  const config = loader.getConfigSnapshot();
+  assert.equal(config.ghost?.enabled, true);
+  assert.ok(Object.isFrozen(config.ghost));
+  assert.strictEqual(loader.getConfigSnapshot(), config);
+  assert.equal(warnings.length, 1);
+  const api = services(config);
+  try {
+    assert.match(textOf(await api.bridge.call("dsh_ghost_see", { tool: "ghost_see" })), /GHOST_NOT_INSTALLED/);
+  } finally { await api.bridge.dispose(); }
+  fs.mkdirSync(binary, { recursive: true });
+  assert.throws(() => new ConfigLoader(base.projectRoot).getConfigSnapshot(), { code: "GHOST_BINARY_INVALID" });
+});
+
+test("Ghost 二进制校验拒绝相对路径、网络路径、非法段及与受保护根双向重叠", { skip: process.platform !== "win32" }, t => {
+  const directory = temporary(t), base = configFor(directory);
+  const context = { projectRoot: base.projectRoot, worktreeRoot: base.isolation.worktree_root, allowedWorkspaces: base.allowed_workspaces };
+  const install = path.join(directory, "install"), binary = path.join(install, "Ghost.EXE");
+  assert.equal(validateGhostBinaryPath("%GHOST_TEST_INSTALL%/Ghost.EXE", context, { ...process.env, GHOST_TEST_INSTALL: install }), binary);
+  for (const invalid of [
+    "Ghost.exe", "C:Ghost.exe", "\\\\server\\share\\Ghost.exe", "\\\\?\\C:\\Ghost.exe",
+    path.join(install, "Ghost.cmd"), path.join(install, "NUL.exe"), path.join(install, "Ghost.exe:alt"),
+    path.join(install, "COM¹.exe"), path.join(install, "CONIN$.exe"),
+    install + "\\..\\Ghost.exe", "%GHOST_TEST_INSTALL%/../Ghost.exe"
+  ]) {
+    assert.throws(() => validateGhostBinaryPath(invalid, context, { ...process.env, GHOST_TEST_INSTALL: install }), { code: "GHOST_BINARY_INVALID" });
+  }
+  for (const forbidden of [base.projectRoot, base.isolation.worktree_root, base.allowed_workspaces[0], directory, path.parse(directory).root, os.homedir()]) {
+    assert.throws(() => validateGhostBinaryPath(path.join(forbidden, "Ghost.exe"), context), { code: "GHOST_BINARY_FORBIDDEN" });
+  }
+  const junction = path.join(directory, "junction");
+  fs.symlinkSync(base.allowed_workspaces[0], junction, "junction");
+  assert.throws(() => validateGhostBinaryPath(path.join(junction, "Ghost.exe"), context), { code: "GHOST_BINARY_FORBIDDEN" });
+});
+
+test("54 个 Ghost 工具分区，验证观察、桌面操作与进程级止损边界", () => {
+  const expected = [
+    "act", "assert", "browser_attach", "browser_close", "browser_launch", "browser_list_installed", "browser_tabs",
+    "clipboard", "desktop_capture", "desktop_click", "desktop_close", "desktop_create", "desktop_describe", "desktop_launch",
+    "desktop_press", "desktop_scroll", "desktop_shortcut", "desktop_type", "desktop_wait_for_window", "desktop_windows",
+    "drag", "find", "focus_policy", "http_get", "http_post", "key", "query", "reset", "run", "screenshot", "scroll",
+    "see", "session_state", "set_focus_policy", "shell", "snapshot", "stats", "stop", "tab_click", "tab_close",
+    "tab_describe", "tab_eval", "tab_find", "tab_navigate", "tab_open", "tab_press", "tab_screenshot", "tab_scroll",
+    "tab_select_option", "tab_text", "tab_type", "tab_wait_for", "wait", "window"
+  ].map(name => "ghost_" + name).sort();
+  const all = [...GHOST_SEE_TOOLS_NATIVE, ...GHOST_ACT_TOOLS, ...GHOST_DENIED_TOOLS];
+  assert.deepEqual([GHOST_SEE_TOOLS_NATIVE.length, GHOST_ACT_TOOLS.length, GHOST_DENIED_TOOLS.length], [13, 14, 27]);
+  assert.equal(new Set(all).size, 54);
+  assert.deepEqual(all.sort(), expected);
+  assert.deepEqual(GHOST_SEE_ENUM, ["ghost_schema", "ghost_window", ...GHOST_SEE_TOOLS_NATIVE]);
+  for (const route of ["dsh_ghost_see", "dsh_ghost_act"] as const) {
+    for (const tool of [...GHOST_DENIED_TOOLS, "ghost_unknown"]) {
+      assert.throws(() => resolveGhostCall(route, tool, {}), { code: "GHOST_TOOL_DENIED" });
+    }
+    for (const args of [{ op: "launch" }, { op: "list", exe: "fixture.exe" }]) {
+      assert.throws(() => resolveGhostCall(route, "ghost_window", args), { code: "GHOST_OPERATION_DENIED" });
+    }
+  }
+  assert.equal(resolveGhostCall("dsh_ghost_see", "ghost_schema", {}).localSchema, true);
+  assert.throws(() => resolveGhostCall("dsh_ghost_see", "ghost_act", {}), { code: "GHOST_ROUTE_MISMATCH" });
+  assert.throws(() => resolveGhostCall("dsh_ghost_act", "ghost_screenshot", {}), { code: "GHOST_ROUTE_MISMATCH" });
+  assert.throws(() => resolveGhostCall("dsh_ghost_act", "ghost_schema", {}), { code: "GHOST_ROUTE_MISMATCH" });
+  for (const args of [{ op: "focus" }, { op: "anchor" }, { op: "state" }, { clear: false }, { name: "窗口" }, { state: "最小化" }]) {
+    assert.throws(() => resolveGhostCall("dsh_ghost_see", "ghost_window", args), { code: "GHOST_ROUTE_MISMATCH" });
+  }
+  const list = resolveGhostCall("dsh_ghost_see", "ghost_window", { include_hidden: false });
+  assert.deepEqual(list.args, { op: "list", include_hidden: false });
+  assert.doesNotThrow(() => assertGhostToolContract(list, { name: "ghost_window", annotations: { readOnlyHint: false } }));
+  assert.throws(() => resolveGhostCall("dsh_ghost_act", "ghost_window", { op: "invalid" }), { code: "GHOST_ARGUMENT_INVALID" });
+  assert.throws(() => resolveGhostCall("dsh_ghost_act", "ghost_stop", { scope: "everywhere" }), { code: "GHOST_ARGUMENT_FORBIDDEN" });
+  assert.deepEqual(resolveGhostCall("dsh_ghost_act", "ghost_stop", {}).args, { scope: "process" });
+  assert.throws(() => parseGhostArguments('{"exe":"fixture.exe"}', "ghost_window"), { code: "GHOST_OPERATION_DENIED" });
+});
+
+test("Ghost 参数按字节、键数和深度限制，运行时验证子进程工具契约", () => {
+  for (const json of [undefined, "", " \n "]) assert.deepEqual(parseGhostArguments(json), {});
+  assert.deepEqual(parseGhostArguments('{"text":"","zero":0,"bool":false,"empty":{},"items":[{"optional":"","text":"保留"}]}'),
+    { zero: 0, bool: false, empty: {}, items: [{ text: "保留" }] });
+  for (const invalid of ["{", "null", "[]", "1", " ".repeat(16385), JSON.stringify({ value: "汉".repeat(5500) }),
+    '{"item":'.repeat(7) + "{}" + "}".repeat(7),
+    JSON.stringify(Object.fromEntries(Array.from({ length: 201 }, (_, i) => ["key" + i, ""])))]) {
+    assert.throws(() => parseGhostArguments(invalid), { code: "GHOST_ARGUMENT_INVALID" });
+  }
+  for (const key of ["SaVe_To", "outputPath", "out_file", "DESTINATION", "FILE_NAME", "path", "cwd", "workdir", "url", "URI", "command", "args", "Executable", "script", "code", "js", "eval", "expression"]) {
+    assert.throws(() => parseGhostArguments(JSON.stringify({ nested: [{ [key]: "敏感值" }] })), { code: "GHOST_ARGUMENT_FORBIDDEN" });
+  }
+  const call = resolveGhostCall("dsh_ghost_see", "ghost_see", { query: "窗口" });
+  assert.throws(() => assertGhostToolContract(call, undefined), { code: "GHOST_TOOL_UNAVAILABLE" });
+  assert.throws(() => assertGhostToolContract(call, { name: call.tool }), { code: "GHOST_TOOL_DRIFT" });
+  const tools = { name: call.tool, annotations: { readOnlyHint: true }, inputSchema: { properties: { selector: {} } } };
+  assert.throws(() => assertGhostToolContract(call, tools), { code: "GHOST_ARGUMENT_INVALID", message: /selector/ });
+  assert.doesNotThrow(() => assertGhostToolContract(call, { ...tools, inputSchema: { ...tools.inputSchema, additionalProperties: true } }));
+});
+
+test("Ghost 文本总量、路径脱敏、截图魔数、数量和解码字节上限", () => {
+  const image = (mimeType: string, bytes: Buffer) => ({ type: "image", mimeType, data: bytes.toString("base64") });
+  const pngBytes = Buffer.from("89504e470d0a1a0a", "hex");
+  const png = image("image/png", pngBytes);
+  const jpeg = image("image/jpeg", Buffer.from("ffd8ff", "hex"));
+  const webp = image("image/webp", Buffer.from("524946460400000057454250", "hex"));
+  const valid = sanitizeGhostResult({ content: [png, jpeg, webp, png, webp] }, true, 64);
+  assert.deepEqual(valid.content.filter(block => block.type === "image"), [png, jpeg, webp, png]);
+  assert.equal(valid.auditExtra.ghost_images, 4);
+  assert.equal(valid.auditExtra.ghost_image_bytes, 31);
+  assert.match(textOf(valid), /第 5 张截图超出/);
+  const tooBig = image("image/png", Buffer.concat([pngBytes, Buffer.alloc(64 * 1024)]));
+  const invalid = sanitizeGhostResult({ content: [tooBig, { ...png, data: "A===" }, image("image/jpeg", pngBytes), image("image/gif", pngBytes), { type: "resource", uri: "隐藏" }] }, true, 64);
+  assert.equal(invalid.auditExtra.ghost_images, 0);
+  assert.match(textOf(invalid), /第 1 张截图超出/);
+  assert.match(textOf(invalid), /第 4 张截图格式无效/);
+  assert.match(textOf(invalid), /不支持的 Ghost 输出块/);
+  assert.match(textOf(sanitizeGhostResult({ content: [png, jpeg] }, false, 64)), /\[已按 include_images=false 省略 2 张截图\]/);
+  assert.equal(textOf(sanitizeGhostResult({ content: [], structuredContent: { visible: true } }, true, 64)), '{"visible":true}');
+  assert.equal(textOf(sanitizeGhostResult({}, true, 64)), "(无输出)");
+  const largeText = sanitizeGhostResult({ content: [
+    { type: "text", text: "token=private-canary-123\0\n" + "汉".repeat(20_000) },
+    { type: "text", text: "字".repeat(20_000) }, png
+  ] }, false, 64);
+  assert.equal(largeText.auditExtra.ghost_truncated, true);
+  assert.ok(largeText.auditExtra.ghost_text_bytes <= MAX_OUTPUT_BYTES);
+  assert.match(textOf(largeText), /REDACTED/);
+  assert.doesNotMatch(textOf(largeText), /private-canary|\0|�/);
+  assert.match(textOf(largeText), /省略 1 张截图/);
+  for (const location of ["C:\\secret\\private", "\\\\server\\secret", "/Users/private", "/home/private"]) {
+    assert.throws(() => sanitizeGhostResult({ isError: true, content: [{ type: "text", text: "\x1b[31m出错\0 " + location + "\n内部第二行" }] }, true, 64),
+      { code: "GHOST_TOOL_FAILED", message: /^出错 \[路径已隐藏\]$/ });
+  }
+  assert.throws(
+    () => sanitizeGhostResult({
+      isError: true,
+      content: [{ type: "text", text: "{\n  \"data\": null,\n  \"error\": \"unknown variant 'normal', expected restore at C:\\\\secret\\\\file\",\n  \"ok\": false\n}" }]
+    }, true, 64),
+    { code: "GHOST_TOOL_FAILED", message: /^unknown variant 'normal', expected restore at \[路径已隐藏\]$/ }
+  );
+});
+
+function ghostFixture(t: TestContext, options: { switches?: string[]; settings?: Partial<GhostSettings> } = {}) {
+  const directory = temporary(t), base = configFor(directory), install = path.join(directory, "install");
+  const binary = path.join(install, "fake-ghost.exe");
+  fs.mkdirSync(install);
+  fs.writeFileSync(binary, "");
+  const config: BridgeConfig = {
+    ...base, server: { ...base.server, port: 0 }, env: { ...base.env, authMode: "bearer" },
+    ghost: { ...ghostSettings(base), enabled: true, allow_actions: true, binary, ...options.settings }
+  };
+  const script = path.join(sourceRoot, "tests", "fixtures", "fake_ghost_mcp.mjs");
+  const mock = mockContext(), manager = new WorktreeManager(mock.ctx, path.join(config.projectRoot, "data", "tasks.json"));
+  let current = config, broken: string | undefined, starts = 0, rejectSend = false, now = Date.now();
+  const events: Array<{ event: string; code: string; reason?: string }> = [];
+  const getConfig = () => current;
+  const ghost = new GhostClient(getConfig, {
+    now: () => now,
+    onEvent: (event, detail) => events.push({ event, code: detail.code, reason: detail.reason }),
+    createTransport: params => {
+      assert.equal(params.command, binary);
+      assert.deepEqual(params.env, { GHOST_SHELL: "off", GHOST_FOCUS_POLICY: "background" });
+      assert.deepEqual(params.args, []);
+      starts++;
+      const transport = new StdioClientTransport({ command: process.execPath, args: [script, ...(options.switches ?? [])], env: params.env, stderr: "pipe" });
+      const send = transport.send.bind(transport);
+      transport.send = async message => {
+        if (rejectSend && "method" in message && message.method === "tools/call") {
+          rejectSend = false;
+          throw new Error("Not connected");
+        }
+        return send(message);
+      };
+      return transport;
+    }
+  });
+  const bridge = new ToolBridge(mock.ctx, manager, getConfig, () => broken, { ghost });
+  t.after(() => bridge.dispose());
+  const see = (tool = "ghost_see", args?: Record<string, unknown>, include_images = true) => bridge.call("dsh_ghost_see", {
+    tool, include_images, ...(args ? { arguments_json: JSON.stringify(args) } : {})
+  });
+  const act = (tool = "ghost_act", args?: Record<string, unknown>, description = "模拟人工确认") => bridge.call("dsh_ghost_act", {
+    tool, description, ...(args ? { arguments_json: JSON.stringify(args) } : {})
+  });
+  return {
+    binary, config, getConfig, bridge, ghost, events, see, act, starts: () => starts,
+    breakConfig: () => { broken = "配置热加载失败"; },
+    update: (ghostConfig: Partial<GhostSettings>) => { current = { ...current, ghost: { ...ghostSettings(current), ...ghostConfig } }; },
+    failNextSend: () => { rejectSend = true; },
+    advance: (ms: number) => { now += ms; }
+  };
+}
+
+test("Ghost 假服务器验证懒启动、并发共享握手、环境隔离、本地 schema 与图片回传", { skip: process.platform !== "win32" }, async t => {
+  const api = ghostFixture(t, { settings: { max_image_kb: 64 } });
+  const canaries = { CANARY_SECRET_TOKEN: "敏感测试值", GHOST_SHELL: "on", GHOST_FOCUS_POLICY: "foreground", GHOST_UNSAFE_FLAG: "潜在覆盖" };
+  const previous = Object.fromEntries(Object.keys(canaries).map(key => [key, process.env[key]]));
+  Object.assign(process.env, canaries);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  assert.equal(api.starts(), 0);
+  assert.equal(api.bridge.toolNames().length, 10);
+  assert.equal(api.bridge.toolNames({ ...api.config, security: { ...api.config.security, enable_pwsh: true } }).length, 13);
+  assert.match(textOf(await api.act("ghost_stop")), /没有运行中的 Ghost/);
+  assert.equal(api.starts(), 0);
+  const [schema, status] = await Promise.all([api.see("ghost_schema"), api.see("ghost_stats")]);
+  assert.match(textOf(schema), /dsh_ghost_see.*只读/);
+  assert.match(textOf(schema), /ghost_window：op（string=list\|focus\|anchor\|state，可选）/);
+  assert.match(textOf(schema), /ghost_stop：scope.*必填/);
+  assert.deepEqual(JSON.parse(textOf(status)).counts, { ghost_stats: 1 });
+  assert.equal(api.starts(), 1);
+  const env = JSON.parse(textOf(await api.see("ghost_see", { mode: "env" })));
+  assert.equal(env.shell, "off");
+  assert.equal(env.focus, "background");
+  assert.ok(!env.keys.includes("CANARY_SECRET_TOKEN") && !env.keys.includes("GHOST_UNSAFE_FLAG"));
+  const windows = await api.see("ghost_window", { include_hidden: true });
+  assert.deepEqual(JSON.parse(textOf(windows)), { op: "list", include_hidden: true });
+  assert.match(textOf(await api.see("ghost_see", { unexpected: true })), /GHOST_ARGUMENT_INVALID/);
+  assert.match(textOf(await api.see("ghost_screenshot", { mode: "oversize" })), /第 3 张截图超出/);
+  assert.match(textOf(await api.see("ghost_screenshot", {}, false)), /省略 2 张截图/);
+  assert.match(textOf(await api.see("ghost_see", { mode: "error" })), /GHOST_TOOL_FAILED.*路径已隐藏/);
+  const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "dsh_ghost_see", arguments: { tool: "ghost_screenshot" } } };
+  const memory = JSON.parse((await memoryMcpDispatch(api.bridge, body)).body) as { result: ToolReply };
+  assert.equal(memory.result.content.filter(block => block.type === "image").length, 2);
+  let running: Awaited<ReturnType<typeof startHttpServer>>;
+  try { running = await startHttpServer(api.getConfig, api.bridge); }
+  catch (error) {
+    if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      t.diagnostic("当前环境禁止监听，图片传输已通过内存入口覆盖。");
+      return;
+    }
+    throw error;
+  }
+  try {
+    const address = running.server.address();
+    assert.ok(address && typeof address === "object");
+    const response = await fetch("http://127.0.0.1:" + address.port + "/mcp", {
+      method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+        authorization: "Bearer " + api.config.env.staticToken }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000)
+    });
+    assert.equal(response.status, 200);
+    const http = await response.json() as { result: ToolReply };
+    assert.deepEqual(http.result.content, memory.result.content);
+  } finally { await running.close(); }
+});
+
+test("Ghost 连续调用超时回收进程，只读限双并发，桌面动作串行且积压有上限", { skip: process.platform !== "win32" }, async t => {
+  const api = ghostFixture(t, { settings: { call_timeout_ms: 1000 } });
+  assert.ok(!(await api.see()).isError);
+  const calls = Array.from({ length: 9 }, () => api.act("ghost_act", { delay_ms: 50 }));
+  const replies = await Promise.all(calls);
+  assert.equal(replies.filter(reply => !reply.isError).length, 8);
+  assert.match(textOf(replies[8]), /GHOST_BUSY/);
+  const observations = await Promise.all(Array.from({ length: 3 }, () => api.see("ghost_see", { delay_ms: 50 })));
+  assert.ok(observations.every(reply => !reply.isError));
+  const stats = JSON.parse(textOf(await api.see("ghost_stats")));
+  assert.deepEqual(stats.peak, { read: 2, write: 1 });
+  for (let index = 0; index < 2; index++) {
+    assert.match(textOf(await api.act("ghost_act", { delay_ms: 1500 })), /GHOST_TIMEOUT/);
+  }
+  assert.equal(api.starts(), 1);
+  assert.ok(api.events.some(event => event.event === "ghost_stop" && event.reason === "连续调用超时"));
+  assert.ok(!(await api.see()).isError);
+  assert.equal(api.starts(), 2);
+});
+
+test("Ghost 仅对发送前断线的只读调用重连一次，已发送的桌面动作绝不重试", { skip: process.platform !== "win32" }, async t => {
+  const api = ghostFixture(t);
+  assert.ok(!(await api.see("ghost_stats")).isError);
+  api.failNextSend();
+  const read = await api.see();
+  assert.ok(!read.isError, textOf(read));
+  assert.equal(JSON.parse(textOf(read)).counts.ghost_see, 1);
+  assert.equal(api.starts(), 2);
+  assert.match(textOf(await api.act("ghost_act", { mode: "crash" })), /GHOST_PROCESS_EXITED/);
+  assert.equal(api.starts(), 2);
+  assert.ok(!(await api.see()).isError);
+  assert.equal(api.starts(), 3);
+  assert.match(textOf(await api.see("ghost_see", { mode: "crash" })), /GHOST_PROCESS_EXITED/);
+  assert.equal(api.starts(), 3);
+});
+
+test("Ghost 握手失败熔断并冷却，子进程 stderr 不回传；只读契约漂移被拒绝", { skip: process.platform !== "win32" }, async t => {
+  const failure = ghostFixture(t, { switches: ["--fail-start"] });
+  for (let index = 0; index < 3; index++) {
+    const reply = await failure.see();
+    assert.match(textOf(reply), /GHOST_UNAVAILABLE/);
+    assert.doesNotMatch(textOf(reply), /内部诊断内容/);
+  }
+  assert.match(textOf(await failure.see()), /GHOST_UNAVAILABLE.*熔断/);
+  assert.equal(failure.starts(), 3);
+  failure.advance(30_001);
+  assert.match(textOf(await failure.see()), /GHOST_UNAVAILABLE/);
+  assert.equal(failure.starts(), 4);
+  const drift = ghostFixture(t, { switches: ["--drift"] });
+  assert.match(textOf(await drift.see()), /GHOST_TOOL_DRIFT/);
+  assert.match(textOf(await drift.see("ghost_snapshot")), /GHOST_TOOL_UNAVAILABLE/);
+  assert.ok(!(await drift.see("ghost_window")).isError);
+});
+
+test("Ghost 热关闭回收，配置错误阻断动作但进程级止损可立即穿透，审计隐藏输入", { skip: process.platform !== "win32" }, async t => {
+  const api = ghostFixture(t);
+  const sensitiveInput = "桌面输入敏感测试值", sensitiveDescription = "动作描述敏感测试值";
+  const typed = await api.act("ghost_desktop_type", { text: sensitiveInput }, sensitiveDescription);
+  assert.ok(!typed.isError, textOf(typed));
+  await api.see("ghost_screenshot");
+  const audit = fs.readFileSync(path.join(api.config.projectRoot, "logs", "audit.jsonl"), "utf8");
+  assert.ok(!audit.includes(sensitiveInput) && !audit.includes(sensitiveDescription) && !audit.includes("arguments_json"));
+  const rows = audit.trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows[0].parameters.ghost_arg_keys, ["text"]);
+  assert.equal(rows[0].parameters.ghost_args_bytes, Buffer.byteLength(JSON.stringify({ text: sensitiveInput })));
+  assert.equal(rows[1].ghost_images, 2);
+  assert.ok(rows[1].ghost_image_bytes > 0);
+  assert.deepEqual(summarizeArguments({ tool: "ghost_act", arguments_json: "{", description: "隐私" }), { tool: "ghost_act", ghost_args_bytes: 1 });
+  assert.equal((summarizeArguments({ arguments_json: JSON.stringify(Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["key" + i, i]))) }).ghost_arg_keys as string[]).length, 16);
+
+  const active = api.act("ghost_act", { delay_ms: 2000 });
+  try {
+    let stats: { active: { write: number } } | undefined;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      stats = JSON.parse(textOf(await api.see("ghost_stats")));
+      if (stats?.active.write === 1) break;
+      await delay(10);
+    }
+    assert.equal(stats?.active.write, 1);
+    api.breakConfig();
+    assert.match(textOf(await api.act()), /CONFIG_STALE_WRITE_BLOCKED/);
+    api.update({ allow_actions: false, enabled: false });
+    assert.ok(!api.bridge.toolNames().includes("dsh_ghost_see") && !api.bridge.toolNames().includes("dsh_ghost_act"));
+    assert.match(textOf(await api.see()), /GHOST_DISABLED/);
+    const stopped = await api.act("ghost_stop");
+    assert.deepEqual(JSON.parse(textOf(stopped)), { scope: "process", active: { read: 0, write: 1 } });
+    await api.ghost.reconcile();
+    assert.match(textOf(await active), /GHOST_PROCESS_EXITED/);
+  } finally { await active; }
+  assert.ok(api.events.some(event => event.event === "ghost_stop" && event.reason === "reconcile"));
+  assert.match(textOf(await api.act("ghost_stop")), /没有运行中的 Ghost/);
+  assert.equal(api.starts(), 1);
+});
+
+test("Ghost 巡检根据文件指纹和空闲期限回收，观察与操作独立曝光", { skip: process.platform !== "win32" }, async t => {
+  const api = ghostFixture(t, { settings: { allow_actions: false, idle_shutdown_minutes: 1 } });
+  assert.ok(api.bridge.toolNames().includes("dsh_ghost_see"));
+  assert.ok(!api.bridge.toolNames().includes("dsh_ghost_act"));
+  assert.match(textOf(await api.act()), /GHOST_ACT_DISABLED/);
+  assert.ok(!(await api.see()).isError);
+  fs.appendFileSync(api.binary, "仅用于指纹变化的占位内容");
+  await api.ghost.reconcile();
+  assert.ok(!(await api.see()).isError);
+  api.advance(60_001);
+  await api.ghost.reconcile();
+  assert.equal(api.events.filter(event => event.event === "ghost_stop" && event.reason === "reconcile").length, 2);
+});
+
+test("MCP SDK 兼容性守卫校验 Ghost Client 与 stdio 传输原型", () => {
+  assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.32.2", ClientCtor: class {} }), { code: "COMPAT_SDK_CONTRACT" });
+  assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.32.2", StdioClientTransportCtor: class { close() {} } }), { code: "COMPAT_SDK_CONTRACT" });
 });

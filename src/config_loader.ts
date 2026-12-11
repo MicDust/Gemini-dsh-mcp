@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, IsolationSettings, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, GhostSettings, IsolationSettings, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, validateRedirectPattern } from "../scripts/oauth_core.mjs";
 
@@ -14,7 +14,19 @@ const workspaceGroupSchema = z.union([
   z.array(z.string().min(1)),
   z.object({ enable_pwsh: z.boolean().default(false), paths: z.array(z.string().min(1)).nullish() }).strict()
 ]).nullish();
+const ghostDefaults = {
+  enabled: false, allow_actions: false, binary: "~/.agents/tools/ghost/ghost-mcp.exe",
+  call_timeout_ms: 25000, idle_shutdown_minutes: 10, max_image_kb: 1536
+} satisfies GhostSettings;
 const schema = z.object({
+  ghost: z.object({
+    enabled: z.boolean().default(ghostDefaults.enabled),
+    allow_actions: z.boolean().default(ghostDefaults.allow_actions),
+    binary: z.string().min(1).default(ghostDefaults.binary),
+    call_timeout_ms: z.number().int().min(1000).max(40000).default(ghostDefaults.call_timeout_ms),
+    idle_shutdown_minutes: z.number().int().min(0).max(1440).default(ghostDefaults.idle_shutdown_minutes),
+    max_image_kb: z.number().int().min(64).max(4096).default(ghostDefaults.max_image_kb)
+  }).strict().nullish(),
   skills: z.object({
     enabled: z.boolean().default(true),
     user_dir: z.string().min(1).optional(),
@@ -52,13 +64,18 @@ export function parseEnv(text: string): Record<string, string> {
   }
   return result;
 }
-export function expandPath(value: string, env: NodeJS.ProcessEnv = process.env): string {
-  const expanded = value.replace(/^~(?=$|[\\/])/, env.USERPROFILE ?? os.homedir()).replace(/%([^%]+)%/g, (_, name: string) => {
+function substitutePath(value: string, env: NodeJS.ProcessEnv): string {
+  return value.replace(/^~(?=$|[\\/])/, env.USERPROFILE ?? os.homedir()).replace(/%([^%]+)%/g, (_, name: string) => {
     const item = env[name];
     if (!item) throw new BridgeError("ENV_MISSING", `缺少路径环境变量：${name}`);
     return item;
   });
-  return path.resolve(expanded);
+}
+export function expandPath(value: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.resolve(substitutePath(value, env));
+}
+export function ghostSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = process.env): GhostSettings {
+  return config.ghost ?? Object.freeze({ ...ghostDefaults, binary: expandPath(ghostDefaults.binary, env) });
 }
 export function skillSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = process.env): SkillSettings {
   if (config.skills) return config.skills;
@@ -109,6 +126,36 @@ export function realPathAllowMissing(value: string): string {
       remaining.push(path.basename(current)); current = parent;
     }
   }
+}
+export function validateGhostBinaryPath(
+  rawBinary: string,
+  context: { projectRoot: string; allowedWorkspaces: readonly string[]; worktreeRoot: string },
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  let physical: string, home: string, roots: string[];
+  const drivePath = /^[A-Za-z]:[\\/]/;
+  try {
+    if (!drivePath.test(rawBinary) && !/^(?:~[\\/]|%[^%\\/]+%)/.test(rawBinary)) throw new Error();
+    const expanded = substitutePath(rawBinary, env);
+    // 路径规范化会消去上级跳转，须先检查变量展开后的原始段。
+    if (!drivePath.test(expanded) || path.win32.extname(expanded).toLowerCase() !== ".exe") throw new Error();
+    validateSegments(expanded);
+    if (/[<>"|?*\x00-\x1f]/.test(expanded)
+      || expanded.split(/[\\/]/).some(segment => /^(?:CONIN\$|CONOUT\$|COM[¹²³]|LPT[¹²³])(?:\.|$)/i.test(segment))) throw new Error();
+    physical = realPathAllowMissing(expandPath(rawBinary, env));
+    validateSegments(physical);
+    if (!drivePath.test(physical) || path.win32.extname(physical).toLowerCase() !== ".exe") throw new Error();
+    home = realPathAllowMissing(env.USERPROFILE ?? os.homedir());
+    roots = [context.projectRoot, context.worktreeRoot, ...context.allowedWorkspaces].map(realPathAllowMissing);
+  } catch {
+    throw new BridgeError("GHOST_BINARY_INVALID", "Ghost 路径必须指向本机盘符下的 .exe 文件，且不得包含上级跳转、设备路径或无效链接。");
+  }
+  const parent = path.dirname(physical);
+  if (normalizedPath(parent) === normalizedPath(path.parse(physical).root) || normalizedPath(parent) === normalizedPath(home)
+    || roots.some(root => isWithin(root, physical) || isWithin(parent, root))) {
+    throw new BridgeError("GHOST_BINARY_FORBIDDEN", "Ghost 可执行文件不得位于桥接目录、托管区或任何白名单工作区内，防止通过工作区修改替换二进制绕过沙盒。");
+  }
+  return physical;
 }
 export function resolveContainedPath(rootDir: string, targetPath: string, options: { mustExist?: boolean } = {}): string {
   validateSegments(targetPath);
@@ -227,6 +274,7 @@ export class ConfigLoader {
   private failedSignature?: string;
   private loadError?: string;
   private snapshot?: BridgeConfig;
+  private warnedMissingGhost?: string;
   lastError = (): string | undefined => this.loadError;
   constructor(private readonly root = PROJECT_ROOT, private readonly warn: (message: string) => void = console.warn) {}
   getConfigSnapshot = (): BridgeConfig => {
@@ -292,6 +340,13 @@ export class ConfigLoader {
       const enabled = raw.skills?.enabled ?? true, workspace_skills = raw.skills?.workspace_skills ?? true;
       const userDir = expandPath(raw.skills?.user_dir ?? "~/.agents/skills");
       if (enabled && isForbiddenWorkspacePath(userDir, this.root)) throw new BridgeError("SKILLS_DIR_FORBIDDEN", "技能目录不允许指向硬性禁入目录（仅允许 ~/.agents/skills 等安全目录）。");
+      const ghostRaw = raw.ghost ?? ghostDefaults;
+      let missingGhost: string | undefined;
+      if (ghostRaw.enabled) {
+        const physical = validateGhostBinaryPath(ghostRaw.binary, { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot });
+        if (!fs.existsSync(physical)) missingGhost = physical;
+        else if (!fs.statSync(physical).isFile()) throw new BridgeError("GHOST_BINARY_INVALID", "Ghost 路径必须指向普通可执行文件。");
+      }
       const snapshot: BridgeConfig = {
         projectRoot: this.root, configPath: yamlPath,
         server: Object.freeze({ host, port, public_base_url: base.replace(/\/$/, "") }),
@@ -300,6 +355,8 @@ export class ConfigLoader {
         readonly_workspaces: Object.freeze(readonlyRoots),
         pwsh_access: tierPwsh,
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
+        // 保留逻辑路径，子进程每次启动时都要重新检查目录联接和软链接的实际目标。
+        ghost: Object.freeze({ ...ghostRaw, binary: expandPath(ghostRaw.binary) }),
         security: Object.freeze({ blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]), history_scope: raw.security.history_scope, enable_pwsh: Boolean(tierPwsh.read_write || tierPwsh.read_only) }),
         isolation: Object.freeze({ ...raw.isolation, worktree_root: worktreeRoot, worktree_workspaces: Object.freeze(worktreeWorkspaces) }),
         oauth: Object.freeze({
@@ -315,6 +372,8 @@ export class ConfigLoader {
       };
       this.snapshot = Object.freeze(snapshot); this.signature = signature;
       this.loadError = undefined; this.failedSignature = undefined;
+      if (missingGhost && missingGhost !== this.warnedMissingGhost) this.warn("本机未找到 Ghost MCP 可执行文件，首次调用前请检查 config.yaml 的 ghost.binary 路径。");
+      this.warnedMissingGhost = missingGhost;
       if (legacy) this.warn("allowed_workspaces 旧数组格式已按只读加载；请迁移到 read_write / read_only 两档配置。");
       if (overlap) this.warn("同一物理工作区同时出现在两档配置中，已按只读优先移出 read_write。");
       if (redundantGlobalPwsh) this.warn("已按 allowed_workspaces 各档 enable_pwsh 生效；建议移除旧的 security.enable_pwsh。");
