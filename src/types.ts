@@ -99,3 +99,9 @@ export interface BridgeConfig {
 }
 export type ConfigProvider = () => BridgeConfig;
 export interface ToolReply { content: Array<{ type: "text"; text: string }>; isError?: boolean }
+export interface BridgeToolAnnotations {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly idempotentHint: boolean;
+  readonly openWorldHint: boolean;
+}

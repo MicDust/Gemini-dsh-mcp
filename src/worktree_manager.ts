@@ -159,7 +159,7 @@ export class WorktreeManager {
             if (this.commandAgents.size < 16) break;
           }
         }
-        if (this.commandAgents.size >= 16) throw new BridgeError("TASK_LIMIT", "无任务后台命令会话已达到 16 个上限，请先通过 dsh_job 结束已有后台命令。");
+        if (this.commandAgents.size >= 16) throw new BridgeError("TASK_LIMIT", "无任务后台命令会话已达到 16 个上限，请先通过 dsh_job_kill 结束已有后台命令。");
       }
       const id = randomUUID();
       const handle = await this.ctx.agents.create({

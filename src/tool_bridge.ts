@@ -2,7 +2,7 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentHandle, BridgeConfig, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolReply } from "./types.js";
+import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolReply } from "./types.js";
 import { assertFileAllowed, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
 import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
 import { executeWorktreeDelete, gitExec, probeGit, WorktreeManager } from "./worktree_manager.js";
@@ -41,9 +41,31 @@ export const toolShapes = {
   dsh_finish: { task_id: taskId, action: z.enum(["keep", "discard"]), commit_message: z.string().min(1).max(4096).optional() },
   dsh_history: { action: z.enum(["list", "read"]), session_id: z.string().max(512).optional(), workspace_filter: workspace.optional(), limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().nonnegative().default(0) },
   dsh_pwsh: { workspace: workspace.optional(), task_id: taskId.optional(), command: z.string().min(1).max(65536), description: z.string().min(1).max(512), workdir_rel: z.string().max(4096).optional(), timeout_ms: z.number().int().min(1).max(30000).default(30000), run_in_background: z.boolean().default(false) },
-  dsh_job: { action: z.enum(["list", "output", "kill"]), job_id: z.string().max(256).optional(), wait_ms: z.number().int().min(0).max(30000).default(5000) }
+  dsh_job: { action: z.enum(["list", "output"]), job_id: z.string().max(256).optional(), wait_ms: z.number().int().min(0).max(30000).default(5000) },
+  dsh_job_kill: { job_id: z.string().min(1).max(256) }
 } satisfies Record<string, z.ZodRawShape>;
 export type ToolName = keyof typeof toolShapes;
+const PWSH_TOOLS: ReadonlySet<ToolName> = new Set(["dsh_pwsh", "dsh_job", "dsh_job_kill"]);
+const READ_ONLY_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+});
+// Gemini 自定义 MCP 连接器依赖 readOnlyHint 决定是否允许静默免弹窗执行；拆分 dsh_job 与 dsh_job_kill 避免后台轮询反复触发写操作确认。
+export const toolAnnotations: Record<ToolName, BridgeToolAnnotations> = {
+  workspace_list: READ_ONLY_ANNOTATIONS,
+  dsh_skill: READ_ONLY_ANNOTATIONS,
+  dsh_codegraph: READ_ONLY_ANNOTATIONS,
+  dsh_inspect: READ_ONLY_ANNOTATIONS,
+  dsh_edit: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
+  dsh_review: READ_ONLY_ANNOTATIONS,
+  dsh_finish: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
+  dsh_history: READ_ONLY_ANNOTATIONS,
+  dsh_pwsh: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
+  dsh_job: READ_ONLY_ANNOTATIONS,
+  dsh_job_kill: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false })
+};
 export const descriptions: Record<ToolName, string> = {
   dsh_skill: "只读列出、搜索或按需加载本机 ~/.agents/skills（及指定工作区 .agents/skills）中的技能说明与附属参考文件；不修改技能库，也不直接执行脚本。",
   dsh_codegraph: "只读查询已建立 .codegraph 索引的白名单项目，一次性返回相关符号源码与调用关系链，适合在 dsh_inspect 或改代码前快速摸清代码结构。",
@@ -53,8 +75,9 @@ export const descriptions: Record<ToolName, string> = {
   dsh_review: "分页审阅任务差异、文件与目录删除及外部改动；Git 原地任务还列出相对私有快照的其他变化（仅路径，不返回正文）并给出人工恢复指引；敏感内容隐藏，切回只读仍可审阅。",
   dsh_finish: "原地模式可选：keep 保留改动并清理备份与私有快照，不创建提交；discard 只用逐文件备份，经全量冲突预检恢复原文件及原有空目录。自动回收等同 keep，之后不能撤销。Worktree 仍须收尾，keep 生成快照分支但不合并；只读档任务仍可收尾。",
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
-  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看或停止。",
-  dsh_job: "查看仍在白名单内的本桥接任务或无任务命令后台进程与增量输出；即使目录已移出白名单，仍可停止本桥接所属后台进程。"
+  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看输出或用 dsh_job_kill 停止。",
+  dsh_job: "只读查看仍在白名单内的本桥接任务或无任务命令后台进程列表与增量输出；不终止进程。",
+  dsh_job_kill: "停止本桥接所属的后台命令进程；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。"
 };
 // 优先按 dsh 结构化错误码翻译为清晰中文建议，仅对无结构化码的参数校验报错做受限文本兜底；严禁透传原始含路径报错。
 export function mapDshToolError(error: { message: string; info?: { name?: string; code?: string } }): BridgeError {
@@ -153,7 +176,7 @@ export class ToolBridge {
     const pwsh = pwshAccess(config);
     const pwshAny = pwsh.read_write || pwsh.read_only;
     return (Object.keys(toolShapes) as ToolName[]).filter(name =>
-      (pwshAny || !["dsh_pwsh", "dsh_job"].includes(name)) && (name !== "dsh_skill" || skillSettings(config).enabled));
+      (pwshAny || !PWSH_TOOLS.has(name)) && (name !== "dsh_skill" || skillSettings(config).enabled));
   }
   private signal(timeoutMs: number): AbortSignal { return AbortSignal.any([this.shutdownController.signal, AbortSignal.timeout(timeoutMs)]); }
   private unwrap(result: DshToolResult): DshToolResult & { isError: false } {
@@ -205,7 +228,7 @@ export class ToolBridge {
     if (snapshot.status === "running" || snapshot.status === "stopping") {
       const seconds = waitMs % 1000 === 0 ? String(waitMs / 1000) : (waitMs / 1000).toFixed(1);
       const reason = args.run_in_background ? "已在后台启动。" : `命令运行超过 ${seconds} 秒，已自动转入后台继续运行（不会被自动终止）。`;
-      return { detached: true, text: `后台任务 job_id: ${jobId}\n${reason}\n已有输出：\n${body}\n提示：请调用 dsh_job(action="output", job_id="${jobId}") 查看后续输出，或调用 dsh_job(action="kill", job_id="${jobId}") 停止。` };
+      return { detached: true, text: `后台任务 job_id: ${jobId}\n${reason}\n已有输出：\n${body}\n提示：请调用 dsh_job(action="output", job_id="${jobId}") 查看后续输出，或调用 dsh_job_kill(job_id="${jobId}") 停止。` };
     }
     let marker = "";
     if (snapshot.status === "completed") {
@@ -229,7 +252,7 @@ export class ToolBridge {
   private async execute(config: BridgeConfig, name: ToolName, raw: Record<string, unknown>): Promise<string> {
     if ((name === "dsh_edit" || name === "dsh_pwsh") && this.configError()) throw new BridgeError("CONFIG_STALE_WRITE_BLOCKED", "当前 config.yaml 热加载失败，服务正沿用旧配置快照；为防权限与预期不符，已暂停所有写入与命令操作，请修正 config.yaml 后重试。");
     const pwsh = pwshAccess(config);
-    if ((name === "dsh_pwsh" || name === "dsh_job") && !(pwsh.read_write || pwsh.read_only)) throw new BridgeError("PWSH_DISABLED", "远程命令执行已关闭；如需启用请在 config.yaml 对应档位将 enable_pwsh 设为 true。");
+    if (PWSH_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only)) throw new BridgeError("PWSH_DISABLED", "远程命令执行已关闭；如需启用请在 config.yaml 对应档位将 enable_pwsh 设为 true。");
     if (name === "dsh_skill") {
       const args = z.object(toolShapes.dsh_skill).strict().parse(raw);
       if (args.action === "list") return listSkills(config, { workspace: args.workspace, query: args.query, page: args.page });
@@ -415,7 +438,7 @@ export class ToolBridge {
           if (op.kind === "delete") {
             const checkJobs = () => {
               const busy = this.manager.hasLiveJobs(task.workspace);
-              if (busy) throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令，为避免并发竞争或文件占用，请先等待完成或通过 dsh_job 结束后再执行删除。");
+              if (busy) throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令，为避免并发竞争或文件占用，请先等待完成或通过 dsh_job_kill 结束后再执行删除。");
             };
             checkJobs();
             const deleted = task.mode === "in-place" ? await executeInPlaceDelete(task, config, op.file_path, Boolean(op.recursive), checkJobs) : executeWorktreeDelete(task, config, op.file_path, Boolean(op.recursive));
@@ -485,22 +508,31 @@ export class ToolBridge {
       const sandboxMode: SandboxMode = access === "read-write" && (git.kind === "none" || git.kind === "unborn") ? "workspace-write" : "read-only";
       return this.runTemporaryPwsh(root, root, workdir, sandboxMode, args);
     }
-    const args = z.object(toolShapes.dsh_job).strict().parse(raw);
+    if (name === "dsh_job") {
+      const args = z.object(toolShapes.dsh_job).strict().parse(raw);
+      const owned = this.collectOwnedJobs(config, false);
+      if (args.action === "list") return JSON.stringify(owned.map(({ job, source }) => ({ ...job, ...(source.taskId ? { task_id: source.taskId } : { workspace: source.workspace }) })), null, 2);
+      if (!args.job_id) throw new BridgeError("ARGUMENT_REQUIRED", "读取后台任务输出必须提供 job_id。");
+      const found = owned.find(({ job }) => job.id === args.job_id);
+      if (!found) throw new BridgeError("JOB_NOT_OWNED", "后台任务不存在或不属于本桥接器的活跃任务。");
+      const caller = found.source.handle.agent;
+      if (args.wait_ms) await this.ctx.jobs.wait(found.job.id, args.wait_ms, caller, this.signal(args.wait_ms + 1000));
+      return JSON.stringify(this.ctx.jobs.read(found.job.id, caller));
+    }
+    const args = z.object(toolShapes.dsh_job_kill).strict().parse(raw);
+    const found = this.collectOwnedJobs(config, true).find(({ job }) => job.id === args.job_id);
+    if (!found) throw new BridgeError("JOB_NOT_OWNED", "后台任务不存在或不属于本桥接器的活跃任务。");
+    return this.ctx.jobs.kill(found.job.id, found.source.handle.agent, "用户通过桥接器停止后台任务");
+  }
+  private collectOwnedJobs(config: BridgeConfig, includeRemovedWorkspaces: boolean) {
     const seen = new Set<string>();
-    const owned = this.manager.activeJobSources()
-      .filter(source => args.action === "kill" || config.allowed_workspaces.some(root => isWithin(root, source.workspace)))
+    return this.manager.activeJobSources()
+      .filter(source => includeRemovedWorkspaces || config.allowed_workspaces.some(root => isWithin(root, source.workspace)))
       .flatMap(source => this.ctx.jobs.list(source.handle.agent).flatMap(job => {
         if (seen.has(job.id)) return [];
         seen.add(job.id);
         return [{ job, source }];
       }));
-    if (args.action === "list") return JSON.stringify(owned.map(({ job, source }) => ({ ...job, ...(source.taskId ? { task_id: source.taskId } : { workspace: source.workspace }) })), null, 2);
-    const found = owned.find(({ job }) => job.id === args.job_id);
-    if (!found) throw new BridgeError("JOB_NOT_OWNED", "后台任务不存在或不属于本桥接器的活跃任务。");
-    const caller = found.source.handle.agent;
-    if (args.action === "kill") return this.ctx.jobs.kill(found.job.id, caller, "用户通过桥接器停止后台任务");
-    if (args.wait_ms) await this.ctx.jobs.wait(found.job.id, args.wait_ms, caller, this.signal(args.wait_ms + 1000));
-    return JSON.stringify(this.ctx.jobs.read(found.job.id, caller));
   }
   async call(name: string, raw: Record<string, unknown>): Promise<ToolReply> {
     const start = performance.now(); let code = "OK", reply: ToolReply;

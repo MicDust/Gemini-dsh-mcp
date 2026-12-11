@@ -20,7 +20,7 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 下载或 `git clone` 本仓库后，在项目根目录打开你常用的编程 Agent（**Claude Code / Codex / Antigravity / Cursor / Windsurf** 等），直接复制发送下面这段话即可由 Agent 全自动完成环境检查、编译测试、零额度环境初始化、隧道配置与证书预热（仅在需要你登录账号和粘贴本机审批密钥时停下请你点选）：
 
 ```text
-请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十一大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
+请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十二大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
 ```
 
 > Agent 专用执行规范与完整排障细节见 **[AGENTS.md](./AGENTS.md)**。
@@ -93,25 +93,27 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
    ```
    点击“下一步” → 勾选风险知情框点“关联” → 在 Google 账号关联页点“同意并继续”。
 3. 浏览器会自动弹出本机中文授权确认页（“允许 Gemini 访问本机桥接？”）：打开本机 `.env` 文件，复制 `ADMIN_APPROVAL_SECRET=` 后面的 64 位字符粘贴进去，点击 **确认授权** 即可自动跳回完成绑定！
+4. **开启只读工具静默免弹窗（关键）**：绑定完成后，直接在连接器网页设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）将工具权限设为 **“始终允许（Always allow）”**，7 个声明了 `readOnlyHint: true` 的只读与轮询工具即可静默执行；后续触发 `dsh_edit`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill` 写操作确认框时，**在聊天弹窗里只点“允许一次（Allow once）”，不要在聊天弹窗点“始终允许”**（规避 Gemini 客户端把网页“始终允许”重置回“每次询问”的已知状态覆盖 Bug）。若从旧版升级工具注解，请先移除旧连接、检查清理 `https://myaccount.google.com/linkedapps` 中的同名残留记录，并在本机执行 `npm run clients:revoke -- --all` 后重新连接以刷新工具元数据缓存。
 
 ---
 
 ## 暴露的 MCP 工具一览
 
-默认开启本地技能且两档命令全关时共 **8 个工具**；任一档开启 `enable_pwsh` 后共 **10 个**。关闭 `skills.enabled` 会隐藏 `dsh_skill`，相应减少 1 个。
+默认开启本地技能且两档命令全关时共 **8 个工具**（其中 6 个只读免弹窗、2 个写操作确认）；任一档开启 `enable_pwsh` 后共 **11 个**（后台轮询 `dsh_job` 与进程终止 `dsh_job_kill` 读写分离，其中 7 个只读免弹窗、4 个写操作确认）。关闭 `skills.enabled` 会隐藏 `dsh_skill`，相应减少 1 个。
 
-| 工具名 | 默认启用 | 说明 |
-| --- | --- | --- |
-| `workspace_list` | 是 | 返回权限、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径、冲突与恢复状态）及未索引托管目录提示；个别目录异常独立提示 |
-| `dsh_codegraph` | 是 | 只读查询白名单项目内的 `.codegraph/` 索引，一次返回相关符号源码与调用链（无 Shell 直接调用、不越界向上查找父目录索引、自动屏蔽敏感文件片段） |
-| `dsh_inspect` | 是 | 浏览原目录或指定任务的实际编辑目录，最多 16 项 `glob` / `grep` / `read`（单批耗时接近 25 秒或输出接近 96KB 提前截断并提示续查起点）；带 `task_id` 登记已读版本 |
-| `dsh_edit` | 是 | 可写目录最多 16 项操作；默认原地直改，同工作区省略 `task_id` 自动复用；非空目录删除须 `recursive: true`，嵌套只读目录及其他仓库不可修改 |
-| `dsh_review` | 是 | 分页审阅逐文件差异、删除与外部改动；Git 原地任务另列相对私有快照的其他变化，仅路径、最多 200 项并隐藏敏感项；Worktree 删除正文仅显示状态与统计 |
-| `dsh_finish` | 是 | 原地模式可选：`keep` 保留并清理双备份，不创建提交；`discard` 无冲突恢复文件及原有空目录；Worktree 仍须显式保留快照分支或放弃副本 |
-| `dsh_history` | 是 | 只读列出（`list`）或按 96KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
-| `dsh_skill` | 是 | 只读列出、搜索、加载 `.agents/skills` 技能正文或附属参考文件；支持 `list` / `load` / `read_file` 与 `page` 分页，不创建 Agent、不执行脚本 |
-| `dsh_pwsh` | 否 | 按档位开关执行命令；Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本和普通/无提交可写目录用可写沙盒；Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令改动不在编辑回滚范围内；前台最多等 30 秒，超时转后台返回 `job_id` |
-| `dsh_job` | 否 | 查看仍在白名单内任务或无任务命令的后台作业；已移出白名单的活跃句柄仍可 `kill` 止损（任一档位开启 `enable_pwsh` 时暴露） |
+| 工具名 | 默认启用 | 只读免确认 (`readOnlyHint`) | 说明 |
+| --- | --- | --- | --- |
+| `workspace_list` | 是 | 是 | 返回权限、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径、冲突与恢复状态）及未索引托管目录提示；个别目录异常独立提示 |
+| `dsh_codegraph` | 是 | 是 | 只读查询白名单项目内的 `.codegraph/` 索引，一次返回相关符号源码与调用链（无 Shell 直接调用、不越界向上查找父目录索引、自动屏蔽敏感文件片段） |
+| `dsh_inspect` | 是 | 是 | 浏览原目录或指定任务的实际编辑目录，最多 16 项 `glob` / `grep` / `read`（单批耗时接近 25 秒或输出接近 96KB 提前截断并提示续查起点）；带 `task_id` 登记已读版本 |
+| `dsh_edit` | 是 | 否 | 可写目录最多 16 项操作；默认原地直改，同工作区省略 `task_id` 自动复用；非空目录删除须 `recursive: true`，嵌套只读目录及其他仓库不可修改 |
+| `dsh_review` | 是 | 是 | 分页审阅逐文件差异、删除与外部改动；Git 原地任务另列相对私有快照的其他变化，仅路径、最多 200 项并隐藏敏感项；Worktree 删除正文仅显示状态与统计 |
+| `dsh_finish` | 是 | 否 | 原地模式可选：`keep` 保留并清理双备份，不创建提交；`discard` 无冲突恢复文件及原有空目录；Worktree 仍须显式保留快照分支或放弃副本 |
+| `dsh_history` | 是 | 是 | 只读列出（`list`）或按 96KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
+| `dsh_skill` | 是 | 是 | 只读列出、搜索、加载 `.agents/skills` 技能正文或附属参考文件；支持 `list` / `load` / `read_file` 与 `page` 分页，不创建 Agent、不执行脚本 |
+| `dsh_pwsh` | 否 | 否 | 按档位开关执行命令；Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本和普通/无提交可写目录用可写沙盒；Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令改动不在编辑回滚范围内；前台最多等 30 秒，超时转后台返回 `job_id` |
+| `dsh_job` | 否 | 是 | 只读列出（`list`）或轮询增量输出（`output`）仍在白名单内任务或无任务命令的后台作业（任一档位开启 `enable_pwsh` 时暴露） |
+| `dsh_job_kill` | 否 | 否 | 停止本桥接所属后台作业；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损（任一档位开启 `enable_pwsh` 时暴露） |
 
 ---
 
@@ -143,7 +145,7 @@ skills:
    - **现状与注意事项**：桥接器仅能访问 `config.yaml` 中显式列入 `read_write` 或 `read_only` 的目录（保存即热生效，无需重启服务），无法像本地全局 Agent 那样随意跨任意未授权目录读写。
    - **待优化方向**：探索更便捷的工作区授权管理体验（如命令行快捷增删白名单路径与状态巡检脚本）。
 3. **分任务并发调度与前台超时自动转后台（云端单主脑）**：
-   - **现状与注意事项**：纯读取（`workspace_list`、`dsh_codegraph`、`dsh_skill`、`dsh_history`、免任务 `dsh_inspect`）与后台任务查询（`dsh_job`）完全不排队；同一工作区的修改和命令排队，最多等待 8 秒，超时返回 `WORKSPACE_BUSY` 提示稍后重试；不同任务（及不同工作区）可以并发执行。`dsh_pwsh` 前台最多等待 `timeout_ms`（≤30 秒），超时未结束会自动转入后台继续运行并返回 `job_id`，通过 `dsh_job` 查看或停止。受限之处在于云端 Gemini 本身仍是单个主脑，不会自行派生多个独立子代理。
+   - **现状与注意事项**：纯读取（`workspace_list`、`dsh_codegraph`、`dsh_skill`、`dsh_history`、免任务 `dsh_inspect`）与后台任务查询/终止（`dsh_job` / `dsh_job_kill`）完全不排队；同一工作区的修改和命令排队，最多等待 8 秒，超时返回 `WORKSPACE_BUSY` 提示稍后重试；不同任务（及不同工作区）可以并发执行。`dsh_pwsh` 前台最多等待 `timeout_ms`（≤30 秒），超时未结束会自动转入后台继续运行并返回 `job_id`，通过只读 `dsh_job` 静默轮询输出或通过 `dsh_job_kill` 停止。受限之处在于云端 Gemini 本身仍是单个主脑，不会自行派生多个独立子代理。
    - **待优化方向**：进一步提升多窗口协作提示，以及可选 Worktree 保留分支的人工清理指引。
 
 ### 设置两档白名单与命令权限（无需重启服务）
@@ -194,6 +196,7 @@ isolation:
 | 两档权限、原地直改+私有快照、双模式 `delete`、本地 `.agents/skills` | 当前工作区源码与 `tests/bridge.test.ts` | TypeScript 编译 + 离线自动化测试（含真实 Windows Git、模拟 `dsh` 上下文） | 2026-12-10 本机 `npm run build` 与 `npm test` 通过（112 项：111 通过、0 失败、1 项非管理员无文件软链跳过） |
 | 统一恢复视图与命令边界提示 | `workspace_list` 恢复状态/备份路径/未索引目录与 `pwsh_boundary` | TypeScript 编译 + 离线自动化测试 + 静态审查 | 2026-12-10 离线测试已通过；真实 Windows ACL 写入拦截与 Gemini Desktop 端到端联调待部署机实测确认 |
 | 公网安全默认收紧、客户端管理脚本与依赖兼容保险丝 | OAuth 4h/30d TTL、首次绑定锁定 DCR、`manage_clients`、`compat_check`、`mapDshToolError` 与文档对齐 | TypeScript 编译 + 离线自动化测试 + 独立代码审查 | 2026-12-10 本机 `npm run build` 与 `npm test` 已通过（118 项：117 通过、0 失败、1 项非管理员无文件软链跳过）；真机 Gemini Desktop 端到端联调待部署机试用确认 |
+| MCP 工具只读注解与后台作业读写分离 | 全量工具 `annotations`（`readOnlyHint` 等 4 项布尔提示）、`mcp.registerTool` 挂载、`dsh_job`（只读 `list`/`output`）与 `dsh_job_kill`（止损终止）拆分 | TypeScript 编译 + 离线自动化测试 + `open-code-review` 审查 | 2026-12-11 本机 `npm run build` 与 `npm test` 已通过（119 项：118 通过、0 失败、1 项非管理员无文件软链跳过）；待重新绑定 Gemini 刷新缓存的工具 Schema |
 
 ### 原地备份模式的已知限制
 

@@ -121,6 +121,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 2. 在 **MCP 服务器网址** 填入 `<PUBLIC_BASE_URL>/mcp`（例如 `https://xxx.tailxxxx.ts.net/mcp`），点击 **下一步** → 勾选风险确认框点 **关联** → 在 Google 账号关联页点 **同意并继续**。
 3. 浏览器弹出“允许 Gemini 访问本机桥接？”页面后，请用户自行打开本机 `.env`，复制 `ADMIN_APPROVAL_SECRET=` 后的 64 位字符粘贴并点 **确认授权**（首尾多复制了空格会自动忽略）。
 4. 用户反馈连上后，用 `Test-Path .\data\tokens.json` 确认已生成令牌哈希文件（绝不打印文件内容）。
+5. **配置静默只读权限并避开 Gemini 状态回退 Bug**：
+   - 提醒用户在 Gemini 连接器设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）将工具权限设为 **“始终允许（Always allow）”**，这样 7 个声明了 `readOnlyHint: true` 的只读工具即可全程静默免弹窗运行。
+   - **重要提醒**：当后续触发 `dsh_edit`、`dsh_finish`、`dsh_pwsh` 或 `dsh_job_kill` 写操作确认卡片时，**在聊天弹窗中只点“允许一次（Allow once）”，切勿在聊天弹窗内点“始终允许”**（否则会触发 Gemini 客户端已知状态覆盖 Bug，把网页后台的“始终允许”重置回“每次询问”）。
+   - 若是从无 `annotations` 的旧版本升级，需先在 `https://gemini.google.com/customize/connectors` 与 `https://myaccount.google.com/linkedapps` 移除旧版残留绑定（如本机启用了 `lock_registration_after_bind: true`，同步执行 `npm run clients:revoke -- --all` 解锁重绑），再重新关联以刷新 Gemini 缓存的工具 Schema。
 
 ### Step 7：按需配置工作区白名单与加固（可选）
 
@@ -136,7 +140,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 ---
 
-## 三、十一大真机联调避坑指南（排障与二开必读）
+## 三、十二大真机联调避坑指南（排障与二开必读）
 
 以下每一条均来自 Windows 11 + Gemini Desktop `app-1.24.1` + `dsh 0.1.5-rc.1` + Edge 真机全链路实测。**二次开发修改代码时，切勿误删以下任何一处兼容逻辑**：
 
@@ -180,3 +184,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 11. **坑 11：`dsh` 自带 `read` 默认上限 2000 行 / 50KB 导致超限报 `DSH_TOOL_FAILED`**
     - **现象**：调用 `dsh_inspect` 的 `read` 时，若传入 `limit > 2000` 或文件较大，底层 `@deepseek-ai/dsh-tool-fs` 直接抛 `limit must be less than or equal to 2000`，默认单次也最多返回 50KB 原始字节（`readMaxBytes`），未到达桥接层 96KB 上限就提前截断或报错。
     - **机制**：已在 `config/bridge.patch.yml` 为 `tool-fs` 配置 `readLimit: 10000` 与 `readMaxBytes: 81920`（80KB，加上行号前缀后不超过 96KB 桥接上限），并在 `src/tool_bridge.ts` 的 `mapDshToolError` 中优先按结构化错误码翻译、并对无码参数校验错误做清晰中文兜底（如 `READ_LIMIT_EXCEEDED`、`READ_OFFSET_OUT_OF_RANGE`）。二次开发时**切勿删除** `bridge.patch.yml` 中的 `tool-fs` 配置段。
+
+12. **坑 12：缺少 MCP `readOnlyHint` 注解或读写混装导致设为“始终允许”后每次看文件仍弹窗（外加 Gemini 聊天弹窗状态回退 Bug）**
+    - **现象**：用户在 Gemini 连接器设置里开启了“始终允许”，但调用 `workspace_list`、`dsh_inspect` 或轮询后台任务输出时依然每次弹出手动授权确认框；在聊天确认卡片里点“始终允许”后，连原本免弹窗的工具也全部退回“每次询问”。
+    - **机制**：① Google 自定义 MCP 连接器强制对所有写操作（`readOnlyHint` 缺省按 `false` 处理）每次手动确认；`src/tool_bridge.ts` 的 `toolAnnotations` 与 `src/http_server.ts` 的 `mcp.registerTool` 已为全部 7 个纯读取/轮询工具（`workspace_list`、`dsh_skill`、`dsh_codegraph`、`dsh_inspect`、`dsh_review`、`dsh_history`、`dsh_job`）显式声明 `readOnlyHint: true, destructiveHint: false`，并将终止后台进程的动作拆分为独立的 `dsh_job_kill`（`readOnlyHint: false`），二次开发新增工具时**必须**在 `toolAnnotations` 显式补齐 4 项布尔注解且严禁往只读工具混入写动作；② Gemini 客户端存在已知状态覆盖 Bug：只允许在连接器网页设置页开启“始终允许”，聊天框弹出写操作确认卡片时**只能点“允许一次”**；③ 升级工具 Schema 后需断开旧连接并清理 `myaccount.google.com/linkedapps` 残留（同时本机 `npm run clients:revoke -- --all` 解锁 DCR）后重连，Gemini 才会刷新缓存的 `annotations`。

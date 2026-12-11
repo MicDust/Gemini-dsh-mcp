@@ -121,7 +121,7 @@ export function assertMcpSdkCompatibility(options: McpSdkCompatOptions = {}): vo
 
   if (
     typeof ServerCtor !== "function"
-    || typeof serverProto?.tool !== "function"
+    || typeof serverProto?.registerTool !== "function"
     || typeof serverProto?.connect !== "function"
     || typeof TransportCtor !== "function"
     || typeof transportProto?.handleRequest !== "function"

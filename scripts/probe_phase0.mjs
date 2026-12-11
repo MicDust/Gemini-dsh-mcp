@@ -116,7 +116,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (body.method.startsWith("notifications/")) { send(response, 202, ""); return; }
     if (body.method === "ping") { result({}); return; }
-    if (body.method === "tools/list") { result({ tools: [{ name: "ping_dsh_bridge", description: "只读探测连通性与云端超时；可设置最多 120 秒延迟，不访问工作区文件。", inputSchema: { type: "object", properties: { delay_ms: { type: "integer", minimum: 0, maximum: 120000, default: 0 } }, additionalProperties: false } }] }); return; }
+    if (body.method === "tools/list") { result({ tools: [{ name: "ping_dsh_bridge", description: "只读探测连通性与云端超时；可设置最多 120 秒延迟，不访问工作区文件。", inputSchema: { type: "object", properties: { delay_ms: { type: "integer", minimum: 0, maximum: 120000, default: 0 } }, additionalProperties: false }, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } }] }); return; }
     if (body.method === "tools/call") {
       if (body.params?.name !== "ping_dsh_bridge") { rpcError(-32602, "工具不存在。"); return; }
       const args = body.params.arguments ?? {}, delay = Object.hasOwn(args, "delay_ms") ? args.delay_ms : 0;

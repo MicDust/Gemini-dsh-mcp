@@ -73,8 +73,19 @@ if (-not (Test-Path -LiteralPath $RunRegPath)) { New-Item -Path $RunRegPath -For
 Set-ItemProperty -LiteralPath $RunRegPath -Name $RunValueName -Value $CommandValue -Type String
 
 if (-not $NoStart) {
-    $ShellCom = New-Object -ComObject WScript.Shell
-    $null = $ShellCom.Run($CommandValue, 0, $false)
+    # 优先经 WMI 独立宿主拉起，脱离 AI Agent 终端工具的 Job Object 回收生命周期；WMI 不可用时回退 WScript.Shell。
+    $Launched = $false
+    try {
+        $CimResult = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine = $CommandValue
+            CurrentDirectory = $ProjectRoot
+        } -ErrorAction Stop
+        $Launched = ($CimResult.ReturnValue -eq 0)
+    } catch {}
+    if (-not $Launched) {
+        $ShellCom = New-Object -ComObject WScript.Shell
+        $null = $ShellCom.Run($CommandValue, 0, $false)
+    }
 }
 
 if ($Mode -eq 'OnGemini') {

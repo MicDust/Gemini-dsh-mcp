@@ -14,7 +14,7 @@ import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/wor
 import { deletedFileHunk, executeInPlaceDelete, MAX_DELETE_DEPTH, MAX_DELETE_NODES, MAX_REMOVED_DIRS, MAX_TASK_BACKUP_BYTES, prepareInPlaceWrite, reconcilePending, type BackupManifest } from "../src/in_place_backup.js";
 import { prepareDelete } from "../src/safe_delete.js";
 import { HistoryReader, decodeSession, scanZstdFrames } from "../src/history_reader.js";
-import { ToolBridge, mapDshToolError } from "../src/tool_bridge.js";
+import { ToolBridge, descriptions, mapDshToolError, toolAnnotations, toolShapes, type ToolName } from "../src/tool_bridge.js";
 import { HttpGateway, memoryMcpDispatch, normalizeStatelessMcpHeaders, startHttpServer } from "../src/http_server.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, constantSecretEqual, hashToken, pkceChallenge, validateAuthorization, validateRedirectPattern } from "../src/oauth.js";
 import { OAuthCore, type HttpInput, type HttpOutput, type OAuthSettings } from "../scripts/oauth_core.mjs";
@@ -275,7 +275,7 @@ test("技能配置热关闭隐藏工具并拒绝三种动作，命令两档与�
   const disabled = fixture.loader.getConfigSnapshot();
   for (const read_write of [false, true]) for (const read_only of [false, true]) for (const enabled of [false, true]) {
     const next: BridgeConfig = { ...disabled, skills: { ...skillSettings(disabled), enabled }, pwsh_access: { read_write, read_only } };
-    assert.equal(bridge.toolNames(next).length, 7 + Number(enabled) + (read_write || read_only ? 2 : 0));
+    assert.equal(bridge.toolNames(next).length, 7 + Number(enabled) + (read_write || read_only ? 3 : 0));
   }
   setSkills(true);
   assert.ok(bridge.toolNames().includes("dsh_skill"));
@@ -520,10 +520,16 @@ test("只读 Agent 及时释放，双向过滤与命令开关实时生效", asyn
   assert.equal(api.mock.counters().created, 1); assert.equal(api.mock.counters().disposed, 1); assert.deepEqual(api.mock.modes, ["read-only"]);
   assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, ops: [{ kind: "read", file_path: "missing.txt" }] })).isError, true);
   assert.equal(api.mock.counters().created, 2); assert.equal(api.mock.counters().disposed, 2);
-  api.update({ ...config, security: { ...config.security, enable_pwsh: true } }); assert.equal(api.bridge.toolNames().length, 10);
+  api.update({ ...config, security: { ...config.security, enable_pwsh: true } }); assert.equal(api.bridge.toolNames().length, 11);
   assert.ok(!(await api.bridge.call("dsh_job", { action: "list" })).isError);
+  assert.ok(!(await api.bridge.call("dsh_job", { action: "list", job_id: "" })).isError);
+  assert.match(textOf(await api.bridge.call("dsh_job", { action: "output" })), /ARGUMENT_REQUIRED/);
+  assert.match(textOf(await api.bridge.call("dsh_job", { action: "output", job_id: "" })), /ARGUMENT_REQUIRED/);
+  assert.match(textOf(await api.bridge.call("dsh_job", { action: "kill" })), /不符合工具契约/);
+  assert.match(textOf(await api.bridge.call("dsh_job_kill", { job_id: "missing-job" })), /JOB_NOT_OWNED/);
   api.update(config); assert.equal(api.bridge.toolNames().length, 8);
   assert.equal((await api.bridge.call("dsh_job", { action: "list" })).isError, true);
+  assert.equal((await api.bridge.call("dsh_job_kill", { job_id: "missing-job" })).isError, true);
   assert.ok(!(await api.bridge.call("dsh_inspect", { workspace: root, ops: Array.from({ length: 16 }, () => ({ kind: "glob", pattern: "*" })) })).isError);
   assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, ops: Array.from({ length: 17 }, () => ({ kind: "glob", pattern: "*" })) })).isError, true);
   assert.equal((await api.bridge.call("dsh_inspect", { workspace: root, sandbox_permissions: "require_escalated", ops: [{ kind: "read", file_path: "hello.txt" }] })).isError, true);
@@ -883,7 +889,7 @@ test("移出白名单后恢复不丢任务，后台作业隐藏但 kill 仍可�
     const hidden = { ...config, allowed_workspaces: [], writable_workspaces: [], readonly_workspaces: [] }; api.update(hidden);
     assert.equal(textOf(await api.bridge.call("dsh_job", { action: "list" })), "[]");
     assert.match(textOf(await api.bridge.call("dsh_job", { action: "output", job_id: job.id, wait_ms: 0 })), /JOB_NOT_OWNED/);
-    assert.ok(!(await api.bridge.call("dsh_job", { action: "kill", job_id: job.id })).isError); assert.equal(job.status, "killed");
+    assert.ok(!(await api.bridge.call("dsh_job_kill", { job_id: job.id })).isError); assert.equal(job.status, "killed");
     const listed = textOf(await api.bridge.call("workspace_list", {})); assert.match(listed, /paused_tasks/); assert.ok(!listed.includes(root));
     await api.manager.dispose(); const recovered = services(hidden); await recovered.manager.recover(hidden);
     assert.equal(recovered.manager.list()[0].id, task.id); assert.equal(recovered.mock.counters().created, 0);
@@ -930,7 +936,7 @@ test("两档内嵌 enable_pwsh 解析、免任务执行、Git 主库只读沙盒
   assert.equal(workspacePwshEnabled(snap, roDir), true);
   assert.equal(workspacePwshEnabled(snap, rwPlain), false);
   const api = services(snap);
-  assert.equal(api.bridge.toolNames().length, 10);
+  assert.equal(api.bridge.toolNames().length, 11);
   assert.match(textOf(await api.bridge.call("dsh_pwsh", { command: "Get-Date", description: "缺少目标" })), /ARGUMENT_REQUIRED/);
   assert.match(textOf(await api.bridge.call("dsh_pwsh", { workspace: rwPlain, command: "Get-Date", description: "可写档关闭" })), /PWSH_DISABLED/);
   const fg = await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "Get-Date", description: "只读档前台命令" });
@@ -965,7 +971,7 @@ test("两档内嵌 enable_pwsh 解析、免任务执行、Git 主库只读沙盒
   const listJson = JSON.parse(textOf(await api.bridge.call("dsh_job", { action: "list" }))) as Array<{ id: string; workspace?: string }>;
   assert.equal(listJson.length, 16); assert.ok(listJson[0].workspace);
   assert.ok(!(await api.bridge.call("dsh_job", { action: "output", job_id: startedIds[0], wait_ms: 0 })).isError);
-  assert.ok(!(await api.bridge.call("dsh_job", { action: "kill", job_id: startedIds[0] })).isError);
+  assert.ok(!(await api.bridge.call("dsh_job_kill", { job_id: startedIds[0] })).isError);
   // 第 0 个被 kill 后已不再 running，新后台命令自动淘汰其旧句柄并成功创建。
   assert.ok(!(await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "Start-Sleep 5", description: "淘汰后新建", run_in_background: true })).isError);
   await api.bridge.dispose();
@@ -1275,7 +1281,9 @@ test("OAuth 内存注入完成 DCR、CSRF、PKCE、刷新轮换、哈希存储�
   const tokenFile = path.join(config.projectRoot, "data", "tokens.json"), onDisk = fs.readFileSync(tokenFile, "utf8");
   assert.ok(!onDisk.includes(access)); assert.ok(!onDisk.includes(refresh)); assert.ok(onDisk.includes(hashToken(access)));
   const authorization = { authorization: "Bearer " + access, host: "127.0.0.1" };
-  assert.equal((await request({ headers: authorization, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } })).status, 200);
+  const toolsResp = await request({ headers: authorization, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });
+  assert.equal(toolsResp.status, 200);
+  assert.equal(((parsed(toolsResp).result as { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> }).tools).find(item => item.name === "workspace_list")?.annotations?.readOnlyHint, true);
   const workspaceReply = await request({ headers: authorization, body: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "workspace_list", arguments: {} } } }); assert.equal(workspaceReply.status, 200); assert.ok(parsed(workspaceReply).result);
   const rotated = await request({ url: "/oauth/token", body: { grant_type: "refresh_token", client_id: clientId, refresh_token: refresh } }); assert.equal(rotated.status, 200);
   assert.equal((await request({ url: "/oauth/token", body: { grant_type: "refresh_token", client_id: clientId, refresh_token: refresh } })).status, 400);
@@ -1344,12 +1352,17 @@ test("真实回环 HTTP 与 SDK 无状态请求兼容旧会话标识，受限环
   };
   const initialized = await invoke({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "离线测试", version: "1" } } }); assert.ok(initialized.result);
   const listed = await invoke({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  assert.equal(((listed.result as Record<string, unknown>).tools as unknown[]).length, 8);
+  const initialTools = (listed.result as Record<string, unknown>).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+  assert.equal(initialTools.length, 8);
+  for (const item of initialTools) assert.deepEqual(item.annotations, toolAnnotations[item.name as ToolName]);
   const workspace = await invoke({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "workspace_list", arguments: {} } }); assert.ok(workspace.result);
   const jsonOnlyAccept = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", accept: "application/json", authorization: "Bearer " + config.env.staticToken }, body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }), signal: AbortSignal.timeout(10000) });
   assert.equal(jsonOnlyAccept.status, 200);
   api.update({ ...config, security: { ...config.security, enable_pwsh: true } });
-  const updated = await invoke({ jsonrpc: "2.0", id: 4, method: "tools/list" }); assert.equal(((updated.result as Record<string, unknown>).tools as unknown[]).length, 10);
+  const updated = await invoke({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+  const updatedTools = (updated.result as Record<string, unknown>).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+  assert.equal(updatedTools.length, 11);
+  for (const item of updatedTools) assert.deepEqual(item.annotations, toolAnnotations[item.name as ToolName]);
 });
 test("动态客户端密钥仅存哈希，授权码与访问令牌到期后拒绝", async t => {
   const directory = temporary(t), config = configFor(directory), settings = oauthSettings(config);
@@ -1473,6 +1486,8 @@ test("dsh_pwsh 前台超时自动转后台：返回 job_id、保留句柄且 dsh
   const jobId = /job_id: (\S+)/.exec(text)?.[1];
   assert.ok(jobId);
   assert.match(text, /已自动转入后台继续运行/);
+  assert.match(text, /dsh_job\(action="output"/);
+  assert.match(text, /dsh_job_kill\(job_id=/);
   assert.match(text, /部分输出/);
   assert.equal(api.mock.counters().created, 1);
   assert.equal(api.mock.counters().disposed, 0);
@@ -1827,7 +1842,7 @@ test("Git 原地任务与免任务根/子目录命令只读，Worktree 与普通
     assert.equal(typeof listing.tasks[0].idle_hours, "number"); assert.equal(listing.tasks[0].expires_in_hours === null, mode === "worktree");
     assert.equal(listing.tasks[0].snapshot === null, mode !== "git"); assert.equal(listing.isolation.git_mode, mode === "worktree" ? "worktree" : "in_place");
     if (mode !== "worktree") assert.equal(listing.workspaces[0].active_task_id, task.id);
-    assert.equal(api.bridge.toolNames().length, 10); await api.manager.finishTask(config, task.id, "discard");
+    assert.equal(api.bridge.toolNames().length, 11); await api.manager.finishTask(config, task.id, "discard");
   });
 });
 
@@ -2481,4 +2496,39 @@ test("mapDshToolError 结构化错误码优先映射且不泄露本机物理路�
   const unknown = mapDshToolError({ message: `unexpected error at ${secretPath}` });
   assert.equal(unknown.code, "DSH_TOOL_FAILED");
   assert.equal(unknown.message.includes("secret"), false);
+});
+
+test("MCP 工具只读注解契约完备，dsh_job 与 dsh_job_kill 读写分离且配置熔断不阻断止损", async t => {
+  const allNames = Object.keys(toolShapes) as ToolName[];
+  const readOnlyNames = allNames.filter(name => toolAnnotations[name].readOnlyHint);
+  const writeNames = allNames.filter(name => !toolAnnotations[name].readOnlyHint);
+  assert.deepEqual(readOnlyNames.sort(), ["dsh_codegraph", "dsh_history", "dsh_inspect", "dsh_job", "dsh_review", "dsh_skill", "workspace_list"]);
+  assert.deepEqual(writeNames.sort(), ["dsh_edit", "dsh_finish", "dsh_job_kill", "dsh_pwsh"]);
+  for (const name of allNames) {
+    const meta = toolAnnotations[name];
+    assert.ok(Object.isFrozen(meta), `${name} 注解对象应为不可变`);
+    assert.ok(descriptions[name].length > 0);
+    assert.equal(typeof meta.readOnlyHint, "boolean");
+    assert.equal(typeof meta.destructiveHint, "boolean");
+    assert.equal(typeof meta.idempotentHint, "boolean");
+    assert.equal(typeof meta.openWorldHint, "boolean");
+    assert.equal(meta.destructiveHint, !meta.readOnlyHint, `${name} 的 readOnlyHint 与 destructiveHint 应严格互补`);
+    assert.equal(meta.openWorldHint, name === "dsh_pwsh", "仅 dsh_pwsh 具备外部联网开放边界");
+  }
+
+  // 配置热加载失败触发写熔断时，后台进程止损工具 dsh_job_kill 仍可执行，且审计摘要记录 job_id 而不记录命令。
+  const base = configFor(temporary(t)), config: BridgeConfig = { ...base, security: { ...base.security, enable_pwsh: true } };
+  let broken: string | undefined;
+  const api = services(config, () => broken), root = config.allowed_workspaces[0];
+  const task = await api.manager.create(config, root), handle = await api.manager.ensureHandle(task);
+  const job: JobSnapshot = { id: "job-stop-loss-1", kind: "pwsh", label: "长耗时命令", status: "running", startedAt: Date.now() };
+  api.mock.ctx.jobs.list = caller => caller === handle.agent ? [job] : [];
+  api.mock.ctx.jobs.kill = id => { assert.equal(id, job.id); job.status = "killed"; return "requested"; };
+  broken = "config.yaml 语法错误";
+  assert.match(textOf(await api.bridge.call("dsh_pwsh", { workspace: root, command: "Get-Date", description: "应被熔断" })), /CONFIG_STALE_WRITE_BLOCKED/);
+  const killed = await api.bridge.call("dsh_job_kill", { job_id: job.id });
+  assert.ok(!killed.isError, textOf(killed));
+  assert.equal(job.status, "killed");
+  assert.deepEqual(summarizeArguments({ job_id: job.id, command: "私密命令" }), { job_id: job.id });
+  await api.bridge.dispose();
 });
