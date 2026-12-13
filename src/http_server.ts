@@ -1,4 +1,5 @@
 ﻿import http from "node:http";
+import os from "node:os";
 import { timingSafeEqual, createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -81,6 +82,30 @@ export function normalizeStatelessMcpHeaders(request: {
     request.headers.accept = "application/json, text/event-stream";
   }
 }
+export interface McpServerNameInput {
+  hostname?: string;
+  publicBaseUrl?: string;
+  platform?: string;
+  arch?: string;
+}
+
+// 依据本机主机名与公网域名动态生成稳定的电脑识别码，避免同账号关联多台电脑时 MCP 服务重名。
+export function buildMcpServerName(input: McpServerNameInput = {}): string {
+  const rawHost = (input.hostname ?? os.hostname() ?? "").trim();
+  const normalizedHost = rawHost.toLowerCase();
+  const hostSlug = normalizedHost.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/g, "");
+  let publicHost = "";
+  if (input.publicBaseUrl) {
+    try { publicHost = new URL(input.publicBaseUrl).hostname.toLowerCase(); }
+    catch { publicHost = input.publicBaseUrl.trim().toLowerCase(); }
+  }
+  const fingerprint = createHash("sha256")
+    .update(`${normalizedHost}\0${publicHost}\0${input.platform ?? process.platform}\0${input.arch ?? process.arch}`)
+    .digest("hex")
+    .slice(0, 6);
+  return hostSlug ? `gemini-dsh-bridge-${hostSlug}-${fingerprint}` : `gemini-dsh-bridge-${fingerprint}`;
+}
+
 export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBridge): Promise<{ server: http.Server; close(): Promise<void> }> {
   assertNodeCompatibility();
   assertMcpSdkCompatibility();
@@ -103,10 +128,10 @@ export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBri
         if (input.method === "POST" && !input.url.startsWith("/mcp")) input.body = await readHttpBody(request);
         const output = await gateway.route(input, async () => {
           const body = await readHttpBody(request, 2 * 1024 * 1024, true);
-          const mcp = new McpServer({ name: "gemini-dsh-bridge", version: "0.1.0" });
+          const snapshot = getConfig();
+          const mcp = new McpServer({ name: buildMcpServerName({ publicBaseUrl: snapshot.server.public_base_url }), version: "0.1.0" });
           const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
           const owned = { server: mcp, transport }; transports.add(owned);
-          const snapshot = getConfig();
           const aborted = () => { void transport.close().catch(() => console.warn("客户端断开时关闭传输失败。")); };
           request.once("aborted", aborted);
           let completeResponse: () => void = () => undefined;

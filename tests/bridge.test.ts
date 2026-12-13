@@ -17,7 +17,7 @@ import { deletedFileHunk, executeInPlaceDelete, MAX_DELETE_DEPTH, MAX_DELETE_NOD
 import { prepareDelete } from "../src/safe_delete.js";
 import { HistoryReader, decodeSession, scanZstdFrames } from "../src/history_reader.js";
 import { ToolBridge, descriptions, mapDshToolError, toolAnnotations, toolShapes, type ToolName } from "../src/tool_bridge.js";
-import { HttpGateway, memoryMcpDispatch, normalizeStatelessMcpHeaders, startHttpServer } from "../src/http_server.js";
+import { HttpGateway, buildMcpServerName, memoryMcpDispatch, normalizeStatelessMcpHeaders, startHttpServer } from "../src/http_server.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, constantSecretEqual, hashToken, pkceChallenge, validateAuthorization, validateRedirectPattern } from "../src/oauth.js";
 import { OAuthCore, type HttpInput, type HttpOutput, type OAuthSettings } from "../scripts/oauth_core.mjs";
 import { inspectClients, prunePendingClients, revokeClients, runCli } from "../scripts/manage_clients.mjs";
@@ -1354,7 +1354,9 @@ test("真实回环 HTTP 与 SDK 无状态请求兼容旧会话标识，受限环
     const response = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
     assert.equal(response.status, 200); return response.json() as Promise<Record<string, unknown>>;
   };
-  const initialized = await invoke({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "离线测试", version: "1" } } }); assert.ok(initialized.result);
+  const initialized = await invoke({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "离线测试", version: "1" } } });
+  assert.ok(initialized.result);
+  assert.equal(((initialized.result as Record<string, unknown>).serverInfo as { name: string }).name, buildMcpServerName({ publicBaseUrl: config.server.public_base_url }));
   const listed = await invoke({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const initialTools = (listed.result as Record<string, unknown>).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
   assert.equal(initialTools.length, 8);
@@ -1367,6 +1369,18 @@ test("真实回环 HTTP 与 SDK 无状态请求兼容旧会话标识，受限环
   const updatedTools = (updated.result as Record<string, unknown>).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
   assert.equal(updatedTools.length, 11);
   for (const item of updatedTools) assert.deepEqual(item.annotations, toolAnnotations[item.name as ToolName]);
+});
+test("MCP 服务名动态附加稳定电脑识别码，同名主机与中文主机名均可区分", () => {
+  const first = buildMcpServerName({ hostname: "DESKTOP-WORK01", publicBaseUrl: "https://desktop-work01.tail000000.ts.net", platform: "win32", arch: "x64" });
+  const same = buildMcpServerName({ hostname: "DESKTOP-WORK01", publicBaseUrl: "https://desktop-work01.tail000000.ts.net", platform: "win32", arch: "x64" });
+  const otherMachine = buildMcpServerName({ hostname: "DESKTOP-WORK01", publicBaseUrl: "https://desktop-work01-1.tail000000.ts.net", platform: "win32", arch: "x64" });
+  const nonAscii = buildMcpServerName({ hostname: "我的主力电脑", publicBaseUrl: "https://pc-a.tail000000.ts.net", platform: "win32", arch: "x64" });
+  const longHost = buildMcpServerName({ hostname: "A".repeat(40) + "---", publicBaseUrl: "https://long.tail000000.ts.net", platform: "win32", arch: "x64" });
+  assert.equal(first, same);
+  assert.match(first, /^gemini-dsh-bridge-desktop-work01-[a-f0-9]{6}$/);
+  assert.notEqual(first, otherMachine);
+  assert.match(nonAscii, /^gemini-dsh-bridge-[a-f0-9]{6}$/);
+  assert.match(longHost, /^gemini-dsh-bridge-a{24}-[a-f0-9]{6}$/);
 });
 test("动态客户端密钥仅存哈希，授权码与访问令牌到期后拒绝", async t => {
   const directory = temporary(t), config = configFor(directory), settings = oauthSettings(config);
