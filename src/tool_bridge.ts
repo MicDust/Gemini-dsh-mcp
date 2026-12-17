@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolContentBlock, ToolReply } from "./types.js";
-import { assertFileAllowed, ghostSettings, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
+import { assertFileAllowed, ghostSettings, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
 import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
 import { executeWorktreeDelete, gitExec, probeGit, WorktreeManager } from "./worktree_manager.js";
 import { assertSafeInPlaceTarget, executeInPlaceDelete, inspectInPlaceRecovery, prepareInPlaceWrite } from "./in_place_backup.js";
@@ -34,12 +34,12 @@ export const toolShapes = {
     page: z.number().int().positive().default(1)
   },
   dsh_codegraph: {
-    workspace,
+    workspace: workspace.optional(),
     query: z.string().trim().min(1).max(1024),
     max_files: z.number().int().min(1).max(24).default(12)
   },
-  dsh_inspect: { workspace, task_id: taskId.optional(), ops: z.array(inspectOp).min(1).max(16) },
-  dsh_edit: { workspace, task_id: taskId.optional(), label: z.string().max(120).optional(), ops: z.array(editOp).min(1).max(16) },
+  dsh_inspect: { workspace: workspace.optional(), task_id: taskId.optional(), ops: z.array(inspectOp).min(1).max(16) },
+  dsh_edit: { workspace: workspace.optional(), task_id: taskId.optional(), label: z.string().max(120).optional(), ops: z.array(editOp).min(1).max(16) },
   dsh_review: { task_id: taskId, file_path: z.string().max(4096).optional(), page: z.number().int().positive().default(1) },
   dsh_finish: { task_id: taskId, action: z.enum(["keep", "discard"]), commit_message: z.string().min(1).max(4096).optional() },
   dsh_history: { action: z.enum(["list", "read"]), session_id: z.string().max(512).optional(), workspace_filter: workspace.optional(), limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().nonnegative().default(0) },
@@ -84,14 +84,14 @@ export const toolAnnotations: Record<ToolName, BridgeToolAnnotations> = {
 };
 export const descriptions: Record<ToolName, string> = {
   dsh_skill: "只读列出、搜索或按需加载本机 ~/.agents/skills（及指定工作区 .agents/skills）中的技能说明与附属参考文件；不修改技能库，也不直接执行脚本。",
-  dsh_codegraph: "只读查询已建立 .codegraph 索引的白名单项目，一次性返回相关符号源码与调用关系链，适合在 dsh_inspect 或改代码前快速摸清代码结构。",
-  workspace_list: "列出工作区权限、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径与恢复状态）、遗留未索引目录及自动回收设置；配置错误时提示写入暂停。",
-  dsh_inspect: "批量读取、搜索或列出文件，最多十六步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。",
-  dsh_edit: "支持 edit、write、delete；删除非空目录须 recursive: true。默认原地直改立即生效，同工作区省略 task_id 自动复用；逐文件备份是撤销依据，Git 另存私有快照用于审阅和人工恢复。无需调用 dsh_finish，默认闲置 48 小时或备份超容量自动保留改动并清理备份，之后不能再撤销；具体期限看 workspace_list。可配置 Worktree 隔离，须显式收尾；嵌套只读目录及其他仓库禁止修改。",
+  dsh_codegraph: "只读查询已建立 .codegraph 索引的白名单项目，一次性返回相关符号源码与调用关系链，适合在 dsh_inspect 或改代码前快速摸清代码结构。省略 workspace 时使用 default_workspace；若当前对话已选定其他项目，请显式传入该项目 workspace。",
+  workspace_list: "列出工作区权限、default_workspace 默认工作区与对话选区规则、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径与恢复状态）、遗留未索引目录及自动回收设置；配置错误时提示写入暂停。",
+  dsh_inspect: "批量读取、搜索或列出文件，最多十六步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。省略 workspace 时优先按 task_id 定位，否则使用 default_workspace；若当前对话已选定其他项目，请显式传入 workspace。",
+  dsh_edit: "支持 edit、write、delete；删除非空目录须 recursive: true。默认原地直改立即生效，同工作区省略 task_id 自动复用；省略 workspace 时优先按 task_id 定位，否则使用 default_workspace（当前对话已选定其他项目时请显式传入 workspace）。逐文件备份是撤销依据，Git 另存私有快照用于审阅和人工恢复。无需调用 dsh_finish，默认闲置 48 小时或备份超容量自动保留改动并清理备份，之后不能再撤销；具体期限看 workspace_list。可配置 Worktree 隔离，须显式收尾；嵌套只读目录及其他仓库禁止修改。",
   dsh_review: "分页审阅任务差异、文件与目录删除及外部改动；Git 原地任务还列出相对私有快照的其他变化（仅路径，不返回正文）并给出人工恢复指引；敏感内容隐藏，切回只读仍可审阅。",
   dsh_finish: "原地模式可选：keep 保留改动并清理备份与私有快照，不创建提交；discard 只用逐文件备份，经全量冲突预检恢复原文件及原有空目录。自动回收等同 keep，之后不能撤销。Worktree 仍须收尾，keep 生成快照分支但不合并；只读档任务仍可收尾。",
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
-  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（传 task_id 或 workspace）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看输出或用 dsh_job_kill 停止。",
+  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（可传 task_id 或 workspace；两者均省略时使用 default_workspace，当前对话已选定其他项目时请显式传入）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看输出或用 dsh_job_kill 停止。",
   dsh_job: "只读查看仍在白名单内的本桥接任务或无任务命令后台进程列表与增量输出；不终止进程。",
   dsh_job_kill: "停止本桥接所属的后台命令进程；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。",
   dsh_ghost_see: "只读查看本机窗口、界面元素和截图。先用 dsh_ghost_see(tool=\"ghost_schema\") 查看参数名，再通过 arguments_json 传入 JSON 对象。ghost_window 在此入口只列出窗口。若无需把截图传回 Gemini，可设 include_images=false。",
@@ -220,7 +220,7 @@ export class ToolBridge {
     return result;
   }
   // 原地任务锁自己的工作区；互不重叠的子目录可并行。读取不加锁，Worktree 收尾兼锁原工作区。
-  private lockKeys(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): string[] {
+  private lockKeys(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>, preResolvedRoot?: string | null): string[] {
     if (tool === "dsh_inspect") return [];
     const rootKey = (target: string): string => `ws:${normalizedPath(target)}`;
     if (typeof args.task_id === "string" && ["dsh_edit", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
@@ -231,7 +231,8 @@ export class ToolBridge {
     }
     if (tool === "dsh_edit" || tool === "dsh_pwsh") {
       try {
-        const root = requireWorkspace(config, String(args.workspace ?? ""));
+        if (preResolvedRoot === null) return [];
+        const root = preResolvedRoot ?? resolveWorkspace(config, typeof args.workspace === "string" ? args.workspace : undefined).root;
         const overlaps = this.manager.list().filter(task => task.state === "active" && task.mode === "in-place" && (isWithin(task.workspace, root) || isWithin(root, task.workspace)));
         return overlaps.length ? overlaps.map(task => rootKey(task.workspace)).sort() : [rootKey(root)];
       }
@@ -239,8 +240,13 @@ export class ToolBridge {
     }
     return [];
   }
-  private reserveLocks(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): { keys: string[]; release(): void } {
-    const keys = new Set(this.lockKeys(config, tool, args));
+  private reserveLocks(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): { keys: string[]; lockedDefaultRoot?: string | null; release(): void } {
+    let lockedDefaultRoot: string | null | undefined;
+    if ((tool === "dsh_edit" || tool === "dsh_pwsh") && typeof args.task_id !== "string" && args.workspace === undefined) {
+      try { lockedDefaultRoot = resolveWorkspace(config, undefined).root; }
+      catch { lockedDefaultRoot = null; }
+    }
+    const keys = new Set(this.lockKeys(config, tool, args, lockedDefaultRoot));
     const roots = [...keys].filter(key => key.startsWith("ws:")).map(key => key.slice(3));
     // 尚未创建任务的请求也登记范围，父子工作区并发进入时不能绕过互斥。
     for (const reserved of this.workspaceReservations.values()) {
@@ -248,7 +254,7 @@ export class ToolBridge {
     }
     const token = Symbol();
     if (roots.length) this.workspaceReservations.set(token, roots);
-    return { keys: [...keys].sort((a, b) => Number(a.startsWith("task:")) - Number(b.startsWith("task:")) || a.localeCompare(b)), release: () => { this.workspaceReservations.delete(token); } };
+    return { keys: [...keys].sort((a, b) => Number(a.startsWith("task:")) - Number(b.startsWith("task:")) || a.localeCompare(b)), lockedDefaultRoot, release: () => { this.workspaceReservations.delete(token); } };
   }
   private async runPwshJob(agent: DshAgent, workdir: string, args: { command: string; description: string; timeout_ms: number; run_in_background: boolean }): Promise<{ text: string; detached: boolean }> {
     const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "pwsh", arguments: { command: args.command, description: args.description, workdir, run_in_background: true }, agent, signal: this.signal(30000) }));
@@ -286,7 +292,47 @@ export class ToolBridge {
   private assertFreshForWrite(): void {
     if (this.configError()) throw new BridgeError("CONFIG_STALE_WRITE_BLOCKED", "当前 config.yaml 热加载失败，服务正沿用旧配置快照；为防权限与预期不符，已暂停所有写入与命令操作，请修正 config.yaml 后重试。");
   }
-  private async execute(config: BridgeConfig, name: ToolName, raw: Record<string, unknown>): Promise<ExecuteResult> {
+  private resolveToolWorkspace(
+    config: BridgeConfig,
+    args: { workspace?: string; task_id?: string },
+    options: {
+      requireWritable?: boolean;
+      verifyTaskWorkspaceExists?: boolean;
+      lockedDefaultRoot?: string | null;
+      noteAudit: (extra: Record<string, string | number | boolean>) => void;
+    }
+  ): { root: string; usedDefault: boolean; task?: ReturnType<WorktreeManager["get"]> } {
+    if (args.workspace !== undefined) {
+      const { root } = resolveWorkspace(config, args.workspace);
+      if (options.requireWritable) requireWritable(config, root);
+      const task = args.task_id ? this.manager.get(args.task_id, config) : undefined;
+      if (task && normalizedPath(task.workspace) !== normalizedPath(root)) {
+        throw new BridgeError("TASK_WORKSPACE_MISMATCH", "task_id 与 workspace 不匹配。");
+      }
+      return { root, usedDefault: false, task };
+    }
+    if (args.task_id) {
+      const task = this.manager.get(args.task_id, config);
+      const root = options.verifyTaskWorkspaceExists ? requireWorkspace(config, task.workspace) : task.workspace;
+      if (options.requireWritable) requireWritable(config, root);
+      return { root, usedDefault: false, task };
+    }
+    const { root, usedDefault } = resolveWorkspace(config, undefined);
+    options.noteAudit({ used_default_workspace: true, resolved_workspace: redact(root) });
+    // 排队期间若热更新改变了 default_workspace，拒绝无锁落盘或错锁执行，要求调用方按新配置重试。
+    if (options.lockedDefaultRoot !== undefined && (options.lockedDefaultRoot === null || normalizedPath(root) !== normalizedPath(options.lockedDefaultRoot))) {
+      throw new BridgeError("CONFIG_CHANGED_RETRY", "等待执行期间 config.yaml 的 default_workspace 已变更，为保障并发锁一致性本次操作未执行，请重试。");
+    }
+    if (options.requireWritable) requireWritable(config, root);
+    return { root, usedDefault };
+  }
+  private async execute(
+    config: BridgeConfig,
+    name: ToolName,
+    raw: Record<string, unknown>,
+    options: { lockedDefaultRoot?: string | null; noteAudit: (extra: Record<string, string | number | boolean>) => void }
+  ): Promise<ExecuteResult> {
+    const { lockedDefaultRoot, noteAudit } = options;
     if (name === "dsh_edit" || name === "dsh_pwsh") this.assertFreshForWrite();
     if (name === "dsh_ghost_see" || name === "dsh_ghost_act") {
       const tool = String(raw.tool), stopping = name === "dsh_ghost_act" && tool === "ghost_stop";
@@ -321,7 +367,8 @@ export class ToolBridge {
       const entries: Array<Record<string, unknown>> = [];
       for (const root of config.allowed_workspaces) {
         const access = workspaceAccess(config, root) ?? "read-only";
-        const entry: Record<string, unknown> = { workspace: root, access, access_label: access === "read-write" ? "可读可改" : "只读不改", git: "unknown", edit_mode: access === "read-only" ? "none" : "unavailable", pwsh_available: false };
+        const isDefault = Boolean(config.default_workspace && normalizedPath(root) === normalizedPath(config.default_workspace));
+        const entry: Record<string, unknown> = { workspace: root, is_default: isDefault, access, access_label: access === "read-write" ? "可读可改" : "只读不改", git: "unknown", edit_mode: access === "read-only" ? "none" : "unavailable", pwsh_available: false };
         try {
           requireWorkspace(config, root);
           const git = await probeGit(root);
@@ -350,6 +397,10 @@ export class ToolBridge {
       const untracked = this.manager.listUntrackedManagedDirs(config);
       const enabledTiers = [...(pwsh.read_write ? ["read_write"] : []), ...(pwsh.read_only ? ["read_only"] : [])];
       return JSON.stringify({
+        default_workspace: config.default_workspace ?? null,
+        workspace_selection_note: config.default_workspace
+          ? "未指定项目时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 省略 workspace 将默认使用 default_workspace；若用户在当前对话已选定某个工作区，本对话后续调用请显式传入该 workspace（或活跃 task_id），不要省略。"
+          : "当前未配置 default_workspace；每次操作请显式传入 workspace（或在已有活跃任务时传入 task_id）。",
         isolation: settings,
         pwsh_access: pwsh,
         ...(enabledTiers.length ? { pwsh_warning: `已开启远程命令执行（${enabledTiers.join(" / ")}）。Windows WRITE_RESTRICTED 沙盒仅限制写入，不限制读取当前账户其他文件与联网；且命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。${pwsh.read_only ? "注意：只读档开启命令仍具备本机账户读取与联网能力。" : ""}` } : {}),
@@ -397,12 +448,13 @@ export class ToolBridge {
     }
     if (name === "dsh_codegraph") {
       const args = z.object(toolShapes.dsh_codegraph).strict().parse(raw);
-      return exploreCodegraph(config, args.workspace, args.query, args.max_files, this.signal(25_000));
+      const { root, usedDefault } = resolveWorkspace(config, args.workspace);
+      if (usedDefault) noteAudit({ used_default_workspace: true, resolved_workspace: redact(root) });
+      return exploreCodegraph(config, root, args.query, args.max_files, this.signal(25_000));
     }
     if (name === "dsh_inspect") {
-      const args = z.object(toolShapes.dsh_inspect).strict().parse(raw), root = requireWorkspace(config, args.workspace);
-      const task = args.task_id ? this.manager.get(args.task_id, config) : undefined;
-      if (task && normalizedPath(task.workspace) !== normalizedPath(root)) throw new BridgeError("TASK_WORKSPACE_MISMATCH", "task_id 与 workspace 不匹配。");
+      const args = z.object(toolShapes.dsh_inspect).strict().parse(raw);
+      const { root, task } = this.resolveToolWorkspace(config, args, { noteAudit });
       if (task) this.manager.touch(task);
       const target = task ? task.mode === "worktree" ? task.worktreeDir : task.workspace : root;
       const handle = task ? await this.manager.ensureHandle(task) : await this.ctx.agents.create({ sessionId: `gemini-bridge-read-${randomUUID()}`, meta: { cwd: target }, setup: (_ctx, agent) => { agent.session.append("sandbox/mode", { mode: "read-only" }); } });
@@ -447,10 +499,13 @@ export class ToolBridge {
       } finally { if (!task) await handle.dispose(); }
     }
     if (name === "dsh_edit") {
-      const args = z.object(toolShapes.dsh_edit).strict().parse(raw), root = requireWorkspace(config, args.workspace);
-      requireWritable(config, root);
-      const existing = args.task_id ? this.manager.get(args.task_id, config) : undefined;
-      if (existing && normalizedPath(existing.workspace) !== normalizedPath(root)) throw new BridgeError("TASK_WORKSPACE_MISMATCH", "task_id 与 workspace 不匹配。");
+      const args = z.object(toolShapes.dsh_edit).strict().parse(raw);
+      const { root, usedDefault, task: existing } = this.resolveToolWorkspace(config, args, {
+        requireWritable: true,
+        verifyTaskWorkspaceExists: true,
+        lockedDefaultRoot,
+        noteAudit
+      });
       // 在创建资源前拒绝缺字段的操作，避免输入错误留下无意义分支。
       for (const op of args.ops) {
         if (op.kind === "edit" && (op.old_string === undefined || op.old_string === "" || op.new_string === undefined) || op.kind === "write" && op.content === undefined) throw new BridgeError("ARGUMENT_REQUIRED", "edit 需要非空 old_string 与 new_string；write 需要 content。");
@@ -468,6 +523,7 @@ export class ToolBridge {
       if (task.mode === "worktree") modeText = `Git Worktree 隔离副本（分支：${task.branch}，主工作区未改动；须显式 dsh_finish 收尾）`;
       else if (task.git) modeText = "Git 原地修改（私有快照 + 逐文件备份，改动立即生效）";
       const lines = [`task_id: ${task.id}\n模式：${modeText}`];
+      if (usedDefault) lines.push(`默认工作空间：${root}`);
       if (reused) lines.push("已自动复用同工作区任务。");
       if (task.mode === "in-place") lines.push(`无需调用 dsh_finish；闲置 ${isolationSettings(config).implicit_task_ttl_hours} 小时或备份超容量时自动收尾并保留改动（之后不能再撤销）；此前可用 dsh_finish(action="discard") 撤销。`);
       if (task.notice) { lines.push(task.notice); delete task.notice; }
@@ -527,11 +583,9 @@ export class ToolBridge {
     }
     if (name === "dsh_pwsh") {
       const args = z.object(toolShapes.dsh_pwsh).strict().parse(raw);
-      if (!args.task_id && !args.workspace) throw new BridgeError("ARGUMENT_REQUIRED", "dsh_pwsh 必须至少提供 task_id 或 workspace。");
-      if (args.task_id) {
-        const task = this.manager.get(args.task_id, config);
+      const { root, task } = this.resolveToolWorkspace(config, args, { lockedDefaultRoot, noteAudit });
+      if (task) {
         this.manager.touch(task);
-        if (args.workspace && normalizedPath(requireWorkspace(config, args.workspace)) !== normalizedPath(task.workspace)) throw new BridgeError("TASK_WORKSPACE_MISMATCH", "task_id 与 workspace 不匹配。");
         const baseDir = task.mode === "worktree" ? task.worktreeDir : task.workspace;
         const workdir = assertFileAllowed(baseDir, args.workdir_rel || ".", config, true);
         if (!fs.statSync(workdir).isDirectory()) throw new BridgeError("WORKDIR_INVALID", "命令工作目录必须是目录。");
@@ -546,7 +600,6 @@ export class ToolBridge {
         }
         return this.runTemporaryPwsh(baseDir, task.workspace, workdir, "read-only", args);
       }
-      const root = requireWorkspace(config, args.workspace!);
       const workdir = assertFileAllowed(root, args.workdir_rel || ".", config, true);
       if (!fs.statSync(workdir).isDirectory()) throw new BridgeError("WORKDIR_INVALID", "命令工作目录必须是目录。");
       const access = workspaceAccess(config, workdir);
@@ -591,12 +644,13 @@ export class ToolBridge {
       if (!Object.hasOwn(toolShapes, name)) throw new BridgeError("TOOL_UNKNOWN", "工具不存在。");
       const tool = name as ToolName;
       const checked = z.object(toolShapes[tool]).strict().parse(raw) as Record<string, unknown>;
-      const operation = async () => {
-        if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，已取消尚未开始的工具调用。");
-        return this.execute(this.getConfig(), tool, checked);
-      };
       const ghost = tool === "dsh_ghost_see" || tool === "dsh_ghost_act";
       const reservation = ghost ? undefined : this.reserveLocks(this.getConfig(), tool, checked);
+      const noteAudit = (extra: Record<string, string | number | boolean>) => { auditExtra = { ...auditExtra, ...extra }; };
+      const operation = async () => {
+        if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，已取消尚未开始的工具调用。");
+        return this.execute(this.getConfig(), tool, checked, { lockedDefaultRoot: reservation?.lockedDefaultRoot, noteAudit });
+      };
       const running = reservation ? this.locks.runAll(reservation.keys, operation, LOCK_WAIT_MS) : operation();
       this.inFlight.add(running);
       let result: ExecuteResult;
@@ -604,7 +658,7 @@ export class ToolBridge {
       if (typeof result === "string") reply = { content: [{ type: "text", text: capOutput(redact(result)) }] };
       else {
         reply = { content: result.content };
-        auditExtra = result.auditExtra;
+        if (result.auditExtra) auditExtra = { ...auditExtra, ...result.auditExtra };
       }
     } catch (error) {
       code = error instanceof z.ZodError ? "ARGUMENT_INVALID" : errorCode(error);

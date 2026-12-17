@@ -81,6 +81,7 @@ export interface BridgeConfig {
   readonly allowed_workspaces: readonly string[];
   readonly writable_workspaces: readonly string[];
   readonly readonly_workspaces?: readonly string[];
+  readonly default_workspace?: string;
   readonly pwsh_access?: PwshAccess;
   readonly security: Readonly<{
     blocked_file_patterns: readonly string[];

@@ -9,7 +9,7 @@ import { zstdCompressSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { AgentHandle, BridgeConfig, DshAgent, DshContext, DshToolResult, GhostSettings, JobSnapshot, ToolReply } from "../src/types.js";
-import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, ghostSettings, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, skillSettings, validateGhostBinaryPath, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
+import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, ghostSettings, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, validateGhostBinaryPath, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
 import { listSkills, loadSkill, readSkillFile, MAX_SKILL_MD_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_ATTACHMENTS } from "../src/skill_reader.js";
 import { KeyedQueue, MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
 import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/worktree_manager.js";
@@ -2934,4 +2934,270 @@ test("Ghost 巡检根据文件指纹和空闲期限回收，观察与操作独�
 test("MCP SDK 兼容性守卫校验 Ghost Client 与 stdio 传输原型", () => {
   assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.32.2", ClientCtor: class {} }), { code: "COMPAT_SDK_CONTRACT" });
   assert.throws(() => assertMcpSdkCompatibility({ readSdkVersion: () => "1.32.2", StdioClientTransportCtor: class { close() {} } }), { code: "COMPAT_SDK_CONTRACT" });
+});
+
+test("default_workspace 配置解析校验、热重载容错与 workspace_list 标记", async t => {
+  const directory = temporary(t), base = configFor(directory);
+  const rwDir = base.allowed_workspaces[0], rwSub = path.join(rwDir, "sub"), roDir = path.join(directory, "ro-ws"), outsideDir = path.join(directory, "outside-ws");
+  fs.mkdirSync(rwSub, { recursive: true }); fs.mkdirSync(roDir, { recursive: true }); fs.mkdirSync(outsideDir, { recursive: true });
+  const envText = `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=默认工作区测试\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`;
+  fs.writeFileSync(path.join(base.projectRoot, ".env"), envText);
+  const writeConfig = (extraLine: string) => {
+    const skills = { user_dir: path.join(directory, "test-skills") };
+    const yaml = [
+      `server: ${JSON.stringify(base.server)}`,
+      "allowed_workspaces:",
+      "  read_write:",
+      "    enable_pwsh: true",
+      `    paths: [${JSON.stringify(rwDir)}]`,
+      "  read_only:",
+      "    enable_pwsh: false",
+      `    paths: [${JSON.stringify(roDir)}]`,
+      ...(extraLine ? [extraLine] : []),
+      "security:",
+      "  blocked_file_patterns: []",
+      "  history_scope: allowed_only",
+      `isolation: ${JSON.stringify(base.isolation)}`,
+      `oauth: ${JSON.stringify(base.oauth)}`,
+      `skills: ${JSON.stringify(skills)}`
+    ].join("\n") + "\n";
+    fs.writeFileSync(base.configPath, `\uFEFF${yaml}`);
+  };
+  const loadFresh = (extraLine: string) => {
+    writeConfig(extraLine);
+    const warnings: string[] = [], loader = new ConfigLoader(base.projectRoot, message => warnings.push(message));
+    return { loader, warnings, snap: loader.getConfigSnapshot() };
+  };
+
+  for (const emptyLine of ["", "default_workspace: null", 'default_workspace: ""', 'default_workspace: "   "']) {
+    const { snap, warnings } = loadFresh(emptyLine);
+    assert.equal(snap.default_workspace, undefined);
+    assert.deepEqual(warnings, []);
+  }
+  assert.equal(loadFresh(`default_workspace: ${JSON.stringify(rwDir)}`).snap.default_workspace, fs.realpathSync.native(rwDir));
+  assert.equal(loadFresh(`default_workspace: ${JSON.stringify(rwSub)}`).snap.default_workspace, fs.realpathSync.native(rwSub));
+  assert.equal(loadFresh(`default_workspace: ${JSON.stringify(roDir)}`).snap.default_workspace, fs.realpathSync.native(roDir));
+
+  const regularFile = path.join(rwDir, "plain-file.txt");
+  fs.writeFileSync(regularFile, "非目录文件");
+  for (const [candidate, code] of [
+    [path.join(directory, "missing-dir"), "DEFAULT_WORKSPACE_INVALID"],
+    [regularFile, "DEFAULT_WORKSPACE_INVALID"],
+    [outsideDir, "DEFAULT_WORKSPACE_NOT_ALLOWED"],
+    [base.projectRoot, "DEFAULT_WORKSPACE_FORBIDDEN"],
+    [process.env.USERPROFILE || os.homedir(), "DEFAULT_WORKSPACE_FORBIDDEN"]
+  ] as const) {
+    writeConfig(`default_workspace: ${JSON.stringify(candidate)}`);
+    const loader = new ConfigLoader(base.projectRoot, () => undefined);
+    assert.throws(() => loader.getConfigSnapshot(), { code });
+  }
+
+  // 热更新改坏 default_workspace 时保留旧快照并熔断写入，修复后立即恢复。
+  writeConfig(`default_workspace: ${JSON.stringify(rwDir)}`);
+  const warnings: string[] = [], loader = new ConfigLoader(base.projectRoot, message => warnings.push(message));
+  const goodSnap = loader.getConfigSnapshot();
+  const api = services(goodSnap, () => loader.lastError());
+  const listBefore = JSON.parse(textOf(await api.bridge.call("workspace_list", {}))) as {
+    default_workspace: string | null;
+    workspace_selection_note: string;
+    workspaces: Array<{ workspace: string; is_default: boolean }>;
+  };
+  assert.equal(listBefore.default_workspace, fs.realpathSync.native(rwDir));
+  assert.match(listBefore.workspace_selection_note, /default_workspace/);
+  assert.equal(listBefore.workspaces.find(item => item.workspace === fs.realpathSync.native(rwDir))?.is_default, true);
+  assert.equal(listBefore.workspaces.find(item => item.workspace === fs.realpathSync.native(roDir))?.is_default, false);
+
+  writeConfig(`default_workspace: ${JSON.stringify(outsideDir)}`);
+  const keptSnap = loader.getConfigSnapshot();
+  assert.equal(keptSnap.default_workspace, fs.realpathSync.native(rwDir));
+  assert.match(loader.lastError() ?? "", /allowed_workspaces/);
+  api.update(keptSnap);
+  assert.match(textOf(await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "blocked.txt", content: "x" }] })), /CONFIG_STALE_WRITE_BLOCKED/);
+  writeConfig(`default_workspace: ${JSON.stringify(rwDir)}`);
+  api.update(loader.getConfigSnapshot());
+  assert.equal(loader.lastError(), undefined);
+  assert.ok(!(await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "ok.txt", content: "恢复后可写" }] })).isError);
+  await api.bridge.dispose();
+});
+
+test("default_workspace 缺省回落、task_id 优先定位、并发锁与审计记录", async t => {
+  const directory = temporary(t), base = configFor(directory);
+  const defaultDir = base.allowed_workspaces[0], otherDir = path.join(directory, "other-project"), roDir = path.join(directory, "ro-default");
+  const userSkills = path.join(directory, "user-skills");
+  fs.mkdirSync(otherDir, { recursive: true }); fs.mkdirSync(roDir, { recursive: true }); fs.mkdirSync(userSkills, { recursive: true });
+  fs.writeFileSync(path.join(roDir, "readme.txt"), "只读默认内容\n");
+  writeSkill(userSkills, "global-only", "", "全局技能");
+  writeSkill(path.join(defaultDir, ".agents", "skills"), "default-ws-skill", "", "默认工作区技能");
+
+  // 1) 未配置 default_workspace 时，四类工具省略 workspace 统一报 ARGUMENT_REQUIRED。
+  const noDefaultConfig: BridgeConfig = {
+    ...base,
+    allowed_workspaces: [defaultDir, otherDir, roDir],
+    writable_workspaces: [defaultDir, otherDir],
+    readonly_workspaces: [roDir],
+    pwsh_access: { read_write: true, read_only: false },
+    skills: { enabled: true, user_dir: userSkills, workspace_skills: true },
+    security: { ...base.security, enable_pwsh: true }
+  };
+  const api = services(noDefaultConfig);
+  assert.match(textOf(await api.bridge.call("dsh_inspect", { ops: [{ kind: "glob", pattern: "*" }] })), /ARGUMENT_REQUIRED/);
+  assert.match(textOf(await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "a.txt", content: "1" }] })), /ARGUMENT_REQUIRED/);
+  assert.match(textOf(await api.bridge.call("dsh_pwsh", { command: "Get-Date", description: "未设默认区" })), /ARGUMENT_REQUIRED/);
+  assert.match(textOf(await api.bridge.call("dsh_codegraph", { query: "ToolBridge" })), /ARGUMENT_REQUIRED/);
+
+  // 2) 配置可写 default_workspace 后，省略 workspace 自动回落并写入审计，纯空白 workspace 不回落。
+  const withDefault: BridgeConfig = { ...noDefaultConfig, default_workspace: fs.realpathSync.native(defaultDir) };
+  api.update(withDefault);
+  assert.throws(() => resolveWorkspace(withDefault, "   "), { code: "WORKSPACE_INVALID" });
+  assert.match(textOf(await api.bridge.call("dsh_inspect", { workspace: "   ", ops: [{ kind: "glob", pattern: "*" }] })), /WORKSPACE_INVALID/);
+  assert.match(textOf(await api.bridge.call("dsh_edit", { workspace: "   ", ops: [{ kind: "write", file_path: "x.txt", content: "1" }] })), /WORKSPACE_INVALID/);
+  assert.match(textOf(await api.bridge.call("dsh_pwsh", { workspace: "   ", command: "Get-Date", description: "空白目录" })), /WORKSPACE_INVALID/);
+  assert.match(textOf(await api.bridge.call("dsh_codegraph", { workspace: "   ", query: "ToolBridge" })), /WORKSPACE_INVALID/);
+
+  const edited = await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "note.txt", content: "默认工作空间内容\n" }] });
+  assert.ok(!edited.isError, textOf(edited));
+  assert.match(textOf(edited), /默认工作空间：/);
+  assert.equal(fs.readFileSync(path.join(defaultDir, "note.txt"), "utf8"), "默认工作空间内容\n");
+
+  // 制造部分失败（第 1 步写盘成功、第 2 步命中不存在文件），确认异常路径同样落盘默认工作空间审计字段。
+  const partialEdit = await api.bridge.call("dsh_edit", {
+    ops: [
+      { kind: "write", file_path: "partial.txt", content: "部分成功" },
+      { kind: "edit", file_path: "missing-for-partial.txt", old_string: "a", new_string: "b" }
+    ]
+  });
+  assert.match(textOf(partialEdit), /BATCH_PARTIAL_FAILURE/);
+
+  const inspected = await api.bridge.call("dsh_inspect", { ops: [{ kind: "read", file_path: "note.txt" }] });
+  assert.ok(!inspected.isError, textOf(inspected));
+  assert.match(textOf(inspected), /默认工作空间内容/);
+
+  const pwshOk = await api.bridge.call("dsh_pwsh", { command: "Get-Date", description: "默认区命令" });
+  assert.ok(!pwshOk.isError, textOf(pwshOk));
+  assert.equal(api.mock.modes.at(-1), "workspace-write");
+
+  const cg = await api.bridge.call("dsh_codegraph", { query: "ToolBridge" });
+  assert.match(textOf(cg), /CODEGRAPH_NOT_INDEXED/);
+
+  // dsh_skill 省略 workspace 仍只读用户技能，不误扫 default_workspace；dsh_history 省略 workspace_filter 仍展示全部白名单工作区会话。
+  const skillListed = textOf(await api.bridge.call("dsh_skill", { action: "list" }));
+  assert.match(skillListed, /global-only/);
+  assert.doesNotMatch(skillListed, /default-ws-skill/);
+  const writeSession = (folder: string, id: string, cwd: string, prompt: string) => {
+    const dir = path.join(withDefault.env.dshHome, "sessions", "multi", folder);
+    fs.mkdirSync(dir, { recursive: true });
+    const line = (value: unknown) => JSON.stringify(value) + "\n";
+    fs.writeFileSync(
+      path.join(dir, "session.v4.jsonl.zstd"),
+      Buffer.concat([
+        zstdCompressSync(line({ type: "session", version: 4, id, cwd, createdAt: Date.now() })),
+        zstdCompressSync(line({ type: "user/message", data: { content: [{ type: "text", text: prompt }] } }))
+      ])
+    );
+  };
+  writeSession("s1", "sess-default-ws", defaultDir, "默认区会话");
+  writeSession("s2", "sess-other-ws", otherDir, "其他项目会话");
+  const historyListed = textOf(await api.bridge.call("dsh_history", { action: "list" }));
+  assert.match(historyListed, /sess-default-ws/);
+  assert.match(historyListed, /sess-other-ws/);
+
+  // 3) 传 task_id 且省略 workspace 时，优先锁定 task.workspace，绝不误落到 default_workspace。
+  const otherEdited = await api.bridge.call("dsh_edit", { workspace: otherDir, ops: [{ kind: "write", file_path: "project.txt", content: "项目初稿\n" }] });
+  assert.ok(!otherEdited.isError, textOf(otherEdited));
+  const otherTaskId = /task_id:\s*([0-9a-f-]{36})/i.exec(textOf(otherEdited))?.[1];
+  assert.ok(otherTaskId);
+  const taskInspect = await api.bridge.call("dsh_inspect", { task_id: otherTaskId, ops: [{ kind: "read", file_path: "project.txt" }] });
+  assert.ok(!taskInspect.isError, textOf(taskInspect));
+  assert.match(textOf(taskInspect), /项目初稿/);
+  const taskEdit = await api.bridge.call("dsh_edit", { task_id: otherTaskId, ops: [{ kind: "edit", file_path: "project.txt", old_string: "项目初稿", new_string: "项目终稿" }] });
+  assert.ok(!taskEdit.isError, textOf(taskEdit));
+  assert.equal(fs.readFileSync(path.join(otherDir, "project.txt"), "utf8"), "项目终稿\n");
+  assert.equal(fs.existsSync(path.join(defaultDir, "project.txt")), false);
+  const taskPwsh = await api.bridge.call("dsh_pwsh", { task_id: otherTaskId, command: "Get-Date", description: "任务目录命令" });
+  assert.ok(!taskPwsh.isError, textOf(taskPwsh));
+
+  // 4) 省略 workspace 并发调用 dsh_pwsh 与 dsh_edit 仍共用 default_workspace 互斥锁，且排队期间热切换 default_workspace 触发 CONFIG_CHANGED_RETRY 防止无锁写入。
+  const order: string[] = [];
+  let releasePwsh!: () => void;
+  let enteredPwsh!: () => void;
+  const pwshGate = new Promise<void>(resolve => { releasePwsh = resolve; });
+  const pwshEntered = new Promise<void>(resolve => { enteredPwsh = resolve; });
+  const origExec = api.mock.ctx.tools.execute;
+  api.mock.ctx.tools.execute = async opts => {
+    if (opts.name === "pwsh" && opts.arguments.description === "锁验证慢命令") {
+      order.push("pwsh:start");
+      enteredPwsh();
+      await pwshGate;
+      order.push("pwsh:end");
+    } else if (opts.name === "write" && String(opts.arguments.file_path).endsWith("queued.txt")) {
+      order.push("edit:run");
+    }
+    return origExec(opts);
+  };
+  const slowPwsh = api.bridge.call("dsh_pwsh", { command: "Start-Sleep 1", description: "锁验证慢命令" });
+  await pwshEntered;
+  const queuedEdit = api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "queued.txt", content: "排队后写入" }] });
+  await delay(50);
+  assert.deepEqual(order, ["pwsh:start"]);
+  releasePwsh();
+  assert.ok(!(await slowPwsh).isError);
+  assert.ok(!(await queuedEdit).isError);
+  assert.deepEqual(order, ["pwsh:start", "pwsh:end", "edit:run"]);
+
+  // 排队等待锁期间热更新 default_workspace 切换至另一目录，必须拒绝以防无锁写入新目标。
+  let releaseDrift!: () => void;
+  let enteredDrift!: () => void;
+  const driftGate = new Promise<void>(resolve => { releaseDrift = resolve; });
+  const driftEntered = new Promise<void>(resolve => { enteredDrift = resolve; });
+  api.mock.ctx.tools.execute = async opts => {
+    if (opts.name === "pwsh" && opts.arguments.description === "热切换漂移测试") {
+      enteredDrift();
+      await driftGate;
+    }
+    return origExec(opts);
+  };
+  const holdDefault = api.bridge.call("dsh_pwsh", { command: "Start-Sleep 1", description: "热切换漂移测试" });
+  await driftEntered;
+  const driftedEdit = api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "must-not-write.txt", content: "不能绕锁写入" }] });
+  await delay(30);
+  api.update({ ...noDefaultConfig, default_workspace: fs.realpathSync.native(otherDir) });
+  releaseDrift();
+  assert.ok(!(await holdDefault).isError);
+  assert.match(textOf(await driftedEdit), /CONFIG_CHANGED_RETRY/);
+  assert.equal(fs.existsSync(path.join(otherDir, "must-not-write.txt")), false);
+  api.mock.ctx.tools.execute = origExec;
+  api.update(withDefault);
+
+  // 5) 只读 default_workspace：省略 workspace 可读不可写，命令按只读档策略门控，且失败路径同样写入审计。
+  api.update({ ...noDefaultConfig, default_workspace: fs.realpathSync.native(roDir) });
+  const roInspect = await api.bridge.call("dsh_inspect", { ops: [{ kind: "read", file_path: "readme.txt" }] });
+  assert.ok(!roInspect.isError, textOf(roInspect));
+  assert.match(textOf(roInspect), /只读默认内容/);
+  assert.match(textOf(await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "deny.txt", content: "x" }] })), /WORKSPACE_READ_ONLY/);
+  assert.match(textOf(await api.bridge.call("dsh_pwsh", { command: "Get-Date", description: "只读默认区关命令" })), /PWSH_DISABLED/);
+  api.update({ ...noDefaultConfig, pwsh_access: { read_write: true, read_only: true }, default_workspace: fs.realpathSync.native(roDir) });
+  assert.ok(!(await api.bridge.call("dsh_pwsh", { command: "Get-Date", description: "只读默认区开命令降级只读" })).isError);
+  assert.equal(api.mock.modes.at(-1), "read-only");
+
+  // 6) 审计日志在成功、部分失败与拦截失败路径均记录默认工作空间与真实解析目录。
+  const auditRows = fs.readFileSync(path.join(withDefault.projectRoot, "logs", "audit.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+  assert.ok(auditRows.some(row => row.tool === "dsh_edit" && row.code === "OK" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(defaultDir)));
+  assert.ok(auditRows.some(row => row.tool === "dsh_edit" && row.code === "BATCH_PARTIAL_FAILURE" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(defaultDir)));
+  assert.ok(auditRows.some(row => row.tool === "dsh_codegraph" && row.code === "CODEGRAPH_NOT_INDEXED" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(defaultDir)));
+  assert.ok(auditRows.some(row => row.tool === "dsh_edit" && row.code === "WORKSPACE_READ_ONLY" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(roDir)));
+  assert.ok(auditRows.some(row => row.tool === "dsh_inspect" && row.code === "OK" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(defaultDir)));
+  assert.ok(auditRows.some(row => row.tool === "dsh_pwsh" && row.code === "OK" && row.used_default_workspace === true && row.resolved_workspace === fs.realpathSync.native(defaultDir)));
+
+  // 7) 运行期 default_workspace 目录被删除或替换为普通文件时，必须拒绝并报 WORKSPACE_INVALID。
+  const volatileDir = path.join(defaultDir, "volatile-default");
+  fs.mkdirSync(volatileDir, { recursive: true });
+  api.update({ ...noDefaultConfig, default_workspace: fs.realpathSync.native(volatileDir) });
+  fs.rmSync(volatileDir, { recursive: true, force: true });
+  assert.match(textOf(await api.bridge.call("dsh_inspect", { ops: [{ kind: "glob", pattern: "*" }] })), /WORKSPACE_INVALID/);
+  fs.writeFileSync(volatileDir, "被替换成普通文件");
+  assert.match(textOf(await api.bridge.call("dsh_edit", { ops: [{ kind: "write", file_path: "bad.txt", content: "x" }] })), /WORKSPACE_INVALID/);
+  await api.bridge.dispose();
 });

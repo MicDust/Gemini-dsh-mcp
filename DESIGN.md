@@ -103,6 +103,9 @@ allowed_workspaces:
       - "C:/Documents"
       - "C:/Projects/YourRepo/reference"
 
+# 可选：未指定 workspace 时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（须已存在、非禁入且位于白名单内）
+default_workspace: "C:/Projects/PlainFolder"
+
 security:
   # 硬性禁入保护：即使误填进 allowed_workspaces，程序也会直接拒绝盘符根目录、
   # 用户主目录(%USERPROFILE%)、~/.dsh 目录以及本桥接项目自身目录
@@ -153,7 +156,7 @@ ghost:
   max_image_kb: 1536
 ```
 
-`BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
+`BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。可选 `default_workspace` 留空或省略表示未配置，配置时须为已存在、非禁入且位于 `allowed_workspaces` 内的物理目录，由 `resolveWorkspace` 统一回落（显式空白串或运行期目录失效报 `WORKSPACE_INVALID`，未配置且省略报 `ARGUMENT_REQUIRED`，排队期间热切换默认工作区报 `CONFIG_CHANGED_RETRY` 防止无锁并发写，成功与失败路径均在审计日志记录 `used_default_workspace` 与 `resolved_workspace`），且不影响 `dsh_skill` / `dsh_history` 的原有缺省语义。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
 
 ### 4.1.1 私有快照、任务恢复与自动回收
 
@@ -204,16 +207,16 @@ ghost:
 ### 核心工具（默认 8 个，skills.enabled 可隐藏技能工具）
 
 1. `workspace_list()`（只读）
-   - 每项返回权限、git、edit_mode（in-place-git/in-place-backup/worktree/none/unavailable）、pwsh_available、pwsh_sandbox（workspace-write/read-only/disabled）、开启命令时的 `pwsh_boundary` 风险边界说明与可复用 active_task_id；root 额外有 branch/clean。
+   - 顶层返回 `default_workspace`（物理路径或 `null`）与 `workspace_selection_note` 选区规则；每项返回 `is_default`、权限、git、edit_mode（in-place-git/in-place-backup/worktree/none/unavailable）、pwsh_available、pwsh_sandbox（workspace-write/read-only/disabled）、开启命令时的 `pwsh_boundary` 风险边界说明与可复用 active_task_id；root 额外有 branch/clean。
    - 顶层 `pwsh_access` 在任一档位开启命令时附 `pwsh_warning` 风险警示；顶层 `isolation` 回显五个可选配置的实际值；若托管区存在未记录在索引中的 `task-*` / `inplace-*` 目录，顶层返回 `untracked_managed_dirs`（含 `store_root`、`dirs` 与人工核对提示）；暂停目录不暴露路径，配置损坏提示写熔断。
    - 每个未收尾任务统一返回 `recovery_state`（`ready` / `conflict` / `finishing_keep` / `finishing_discard` / `backup_missing` / `backup_corrupted`）及异常时的 `recovery_hint`、`idle_hours`、`expires_in_hours`（Worktree 为 null）、`pwsh_sandbox` 与 `pwsh_boundary`；Worktree 附 `branch`、`worktree_dir` 及已有 `snapshot_commit`；原地任务附 `backup_dir`、`backup_summary`（清单状态、跟踪文件数、已删目录数、tainted 与冲突计数、备份字节数）以及 `snapshot`（ref、前八位提交、文件数、跳过数或 null）。
 
-2. `dsh_inspect(workspace: string, ops: Array<{ kind: "glob" | "grep" | "read", pattern?: string, file_path?: string, include?: string, offset?: number, limit?: number }>, task_id?: string)`（只读）
-   - **免开任务直接探索**：传 `workspace` 即可在一次请求里批量执行最多 16 步找文件（`glob`）、搜代码（`grep`）或分页读文件（`read`）。单次 `read` 由 `bridge.patch.yml` 中 `tool-fs` 的 `readLimit: 10000` 和 `readMaxBytes: 80KB` 控制，超出时返回 `offset` 续读提示。
+2. `dsh_inspect(ops: Array<{ kind: "glob" | "grep" | "read", pattern?: string, file_path?: string, include?: string, offset?: number, limit?: number }>, workspace?: string, task_id?: string)`（只读）
+   - **免开任务直接探索**：传 `workspace`（或省略时优先按 `task_id` 定位，否则使用 `default_workspace`）即可在一次请求里批量执行最多 16 步找文件（`glob`）、搜代码（`grep`）或分页读文件（`read`）。单次 `read` 由 `bridge.patch.yml` 中 `tool-fs` 的 `readLimit: 10000` 和 `readMaxBytes: 80KB` 控制，超出时返回 `offset` 续读提示。
    - 传 `task_id` 时，Worktree 读取隔离目录，原地任务读取原目录，均使用同一任务 Agent 登记“先读后改”版本；切回只读仍可读取。总输出不超过 `96KB` 且单批耗时预算 `25 秒`，超限提示下一批起点。
 
-3. `dsh_edit(workspace: string, ops: Array<{ kind: "edit" | "write" | "delete", file_path: string, old_string?: string, new_string?: string, content?: string, replace_all?: boolean, recursive?: boolean }>, task_id?: string, label?: string)`（可写目录编辑与删除）
-   - 先检查熔断、可写权限、任务归属、操作字段及文件权限，再 acquire。默认 root/inside 建 Git 原地任务并尝试快照，none/unborn 仅备份；unknown 拒绝。git_mode 或强制目录选择 Worktree 时只接受 Git 根。同工作区既有原地任务自动复用，配置改成 Worktree 后仍复用；create 保持严格冲突语义。父子任务及收尾中的任务仍互斥，冲突返回 task_id。最多 32 个活跃任务。
+3. `dsh_edit(ops: Array<{ kind: "edit" | "write" | "delete", file_path: string, old_string?: string, new_string?: string, content?: string, replace_all?: boolean, recursive?: boolean }>, workspace?: string, task_id?: string, label?: string)`（可写目录编辑与删除）
+   - 先检查熔断、工作区解析（省略 `workspace` 时优先按 `task_id` 定位，否则使用 `default_workspace`）、可写权限、任务归属、操作字段及文件权限，再 acquire。默认 root/inside 建 Git 原地任务并尝试快照，none/unborn 仅备份；unknown 拒绝。git_mode 或强制目录选择 Worktree 时只接受 Git 根。同工作区既有原地任务自动复用，配置改成 Worktree 后仍复用；create 保持严格冲突语义。父子任务及收尾中的任务仍互斥，冲突返回 task_id。最多 32 个活跃任务。
    - 回复首行 task_id，区分三种模式；原地模式提示闲置期限、无需显式收尾、自动保留之后不能撤销；快照失败原因只提示一次。无 task_id 的 edit 预读，write 覆盖仍须同任务先读。写入沿用 prepareInPlaceWrite → 原生工具 → settle 与版本锁。
    - **逐项生效与回报**：`edit` / `write` 沿用原生工具与字段容忍度；仅 `delete` 支持 recursive，且不得携带 content/old_string/new_string/replace_all。宿主级 delete 非空目录须显式 recursive: true；根路径在建任务前拒绝，不留下孤立任务。删除前检查同任务及父子工作区所有句柄的 running/stopping 作业；原地 Git 探测返回后再次检查。成功返回文件/目录类型和删除计数；执行阶段失败可能部分生效，按磁盘结果保留可回滚记录，不承诺跨文件事务。
 
@@ -239,13 +242,13 @@ ghost:
    - frontmatter 对齐 dsh 文件技能：严格起止 `---`、BOM/CRLF 兼容、YAML maxAliasCount=32、合法 name 与 description，兼容三种 whenToUse 键；仅支持 disable-model-invocation 策略（布尔或 0/1），旧调用策略键无效。禁止模型调用的技能不列出、也不可加载或读取附属文件。
    - SKILL.md 上限 256KB，文本读取先检查前 8KB 空字节；附属文件上限 1MB，清单最多递归三层、展示 60 项并注明省略数。隐藏目录、敏感文件与外部链接不入清单。目录残留和隐藏/禁用条目静默忽略，异常最多展示前 5 条无正文摘要；完整文本先脱敏再做 96KB 分页，避免凭据跨页切断后漏脱敏，ToolBridge 出口继续统一脱敏。工作区技能附不受信任内容提示；审计只记 name/action/page 等安全摘要，不记 query 或正文。
 
-8. `dsh_codegraph(workspace: string, query: string, max_files: number = 12)`（只读）
-   - 仅在白名单工作区边界内向上查找 `.codegraph/` 索引目录（拒绝越界向上读取父目录索引），优先直接由 Node 拉起 `@colbymchenry/codegraph` 的 `npm-shim.js`（或 `CODEGRAPH_BIN` / 可执行文件，全程 `shell: false` 防参数注入），执行 `--no-color explore` 返回相关符号源码与调用链，过滤输出中可能命中的敏感文件片段并统一经 96KB 截断与脱敏。不加锁、不阻塞其他任务。
+8. `dsh_codegraph(query: string, workspace?: string, max_files: number = 12)`（只读）
+   - 仅在白名单工作区边界内向上查找 `.codegraph/` 索引目录（省略 `workspace` 时使用 `default_workspace`，拒绝越界向上读取父目录索引），优先直接由 Node 拉起 `@colbymchenry/codegraph` 的 `npm-shim.js`（或 `CODEGRAPH_BIN` / 可执行文件，全程 `shell: false` 防参数注入），执行 `--no-color explore` 返回相关符号源码与调用链，过滤输出中可能命中的敏感文件片段并统一经 96KB 截断与脱敏。不加锁、不阻塞其他任务。
 
 ### 可选命令工具（任一档位 `enable_pwsh: true` 时增加 3 个）
 
 9. `dsh_pwsh(command: string, description: string, task_id?: string, workspace?: string, workdir_rel?: string, timeout_ms: number = 30000, run_in_background: boolean = false)`（命令执行，`readOnlyHint: false, openWorldHint: true`）
-   - 至少提供 task_id 或 workspace，按目标档位 enable_pwsh 放行，配置损坏先熔断。Git 原地任务及免任务 root/inside 一律 read-only；Worktree 副本及 none/unborn 可写档用 workspace-write；只读档强制只读，unknown 拒绝。后台启动，前台最多等 30 秒，未结束返回 job_id；临时后台句柄上限 16 个，淘汰已结束会话。
+   - 优先按 `task_id` 或 `workspace` 定位，两者均省略时回落到 `default_workspace`（未配置时报 `ARGUMENT_REQUIRED`），按目标档位 enable_pwsh 放行，配置损坏先熔断。Git 原地任务及免任务 root/inside 一律 read-only；Worktree 副本及 none/unborn 可写档用 workspace-write；只读档强制只读，unknown 拒绝。后台启动，前台最多等 30 秒，未结束返回 job_id；临时后台句柄上限 16 个，淘汰已结束会话。
 10. `dsh_job(action: "list" | "output", job_id?: string, wait_ms: number = 5000)`（只读轮询，`readOnlyHint: true`）
    - 从 `activeJobSources` 统一只读查询任务句柄与无任务后台命令句柄，只显示仍在白名单内的工作区作业；与进程终止分离，使 Gemini 在“始终允许”下轮询异步输出免弹窗。
 11. `dsh_job_kill(job_id: string)`（进程终止止损，`readOnlyHint: false`）

@@ -103,15 +103,15 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 
 | 工具名 | 默认启用 | 只读免确认 (`readOnlyHint`) | 说明 |
 | --- | --- | --- | --- |
-| `workspace_list` | 是 | 是 | 返回权限、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径、冲突与恢复状态）及未索引托管目录提示；个别目录异常独立提示 |
-| `dsh_codegraph` | 是 | 是 | 只读查询白名单项目内的 `.codegraph/` 索引，一次返回相关符号源码与调用链（无 Shell 直接调用、不越界向上查找父目录索引、自动屏蔽敏感文件片段） |
-| `dsh_inspect` | 是 | 是 | 浏览原目录或指定任务的实际编辑目录，最多 16 项 `glob` / `grep` / `read`（单批耗时接近 25 秒或输出接近 96KB 提前截断并提示续查起点）；带 `task_id` 登记已读版本 |
-| `dsh_edit` | 是 | 否 | 可写目录最多 16 项操作；默认原地直改，同工作区省略 `task_id` 自动复用；非空目录删除须 `recursive: true`，嵌套只读目录及其他仓库不可修改 |
+| `workspace_list` | 是 | 是 | 返回权限、`default_workspace` 默认工作区与选区规则、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径、冲突与恢复状态）及未索引托管目录提示；个别目录异常独立提示 |
+| `dsh_codegraph` | 是 | 是 | 只读查询白名单项目内的 `.codegraph/` 索引，一次返回相关符号源码与调用链（省略 `workspace` 时使用 `default_workspace`；无 Shell 直接调用、不越界向上查找父目录索引、自动屏蔽敏感文件片段） |
+| `dsh_inspect` | 是 | 是 | 浏览原目录或指定任务的实际编辑目录，最多 16 项 `glob` / `grep` / `read`（省略 `workspace` 时优先按 `task_id` 定位，否则使用 `default_workspace`；单批耗时接近 25 秒或输出接近 96KB 提前截断并提示续查起点）；带 `task_id` 登记已读版本 |
+| `dsh_edit` | 是 | 否 | 可写目录最多 16 项操作；默认原地直改，同工作区省略 `task_id` 自动复用；省略 `workspace` 时优先按 `task_id` 定位，否则使用 `default_workspace`；非空目录删除须 `recursive: true`，嵌套只读目录及其他仓库不可修改 |
 | `dsh_review` | 是 | 是 | 分页审阅逐文件差异、删除与外部改动；Git 原地任务另列相对私有快照的其他变化，仅路径、最多 200 项并隐藏敏感项；Worktree 删除正文仅显示状态与统计 |
 | `dsh_finish` | 是 | 否 | 原地模式可选：`keep` 保留并清理双备份，不创建提交；`discard` 无冲突恢复文件及原有空目录；Worktree 仍须显式保留快照分支或放弃副本 |
 | `dsh_history` | 是 | 是 | 只读列出（`list`）或按 96KB 分页读取（`read`）本机 `~/.dsh/sessions` 历史对话（默认仅限白名单工作区） |
 | `dsh_skill` | 是 | 是 | 只读列出、搜索、加载 `.agents/skills` 技能正文或附属参考文件；支持 `list` / `load` / `read_file` 与 `page` 分页，不创建 Agent、不执行脚本 |
-| `dsh_pwsh` | 否 | 否 | 按档位开关执行命令；Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本和普通/无提交可写目录用可写沙盒；Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令改动不在编辑回滚范围内；前台最多等 30 秒，超时转后台返回 `job_id` |
+| `dsh_pwsh` | 否 | 否 | 按档位开关执行命令（可传 `task_id` 或 `workspace`，两者均省略时使用 `default_workspace`）；Git 原地任务及免任务已提交 Git 根/子目录一律只读沙盒，Worktree 副本和普通/无提交可写目录用可写沙盒；Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令改动不在编辑回滚范围内；前台最多等 30 秒，超时转后台返回 `job_id` |
 | `dsh_job` | 否 | 是 | 只读列出（`list`）或轮询增量输出（`output`）仍在白名单内任务或无任务命令的后台作业（任一档位开启 `enable_pwsh` 时暴露） |
 | `dsh_job_kill` | 否 | 否 | 停止本桥接所属后台作业；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损（任一档位开启 `enable_pwsh` 时暴露） |
 | `dsh_ghost_see` | 否 | 是 | 查看本机窗口、界面元素和截图。用 `tool="ghost_schema"` 查询参数，`ghost_window` 在此入口仅列出窗口 |
@@ -185,9 +185,12 @@ allowed_workspaces:
     paths:
       - "C:/Documents"
       - "C:/Projects/YourRepo/reference"
+
+# 可选：未指定工作区时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（须已存在且位于上方白名单内；留空或省略表示不设默认工作区）
+default_workspace: "C:/Projects/PlainFolder"
 ```
 
-空子键或 `null` 按空数组处理；旧写法依然兼容读取。目录必须已存在；Git 子目录默认可原地编辑，快照仅限该子目录，Worktree 模式则须使用仓库根目录。任务创建后切回只读仍可读取、审阅、收尾；移出白名单暂停访问并停止自动回收，重新加入后可收尾。配置热更新只影响新建任务的模式，既有原地任务仍自动复用。
+空子键或 `null` 按空数组处理；旧写法依然兼容读取。目录必须已存在；配置 `default_workspace` 后，未指定项目时省略 `workspace` 会自动回落到该目录（支持热更新；`dsh_skill` 与 `dsh_history` 保持原语义不受影响）；在同一聊天窗口选定其他项目后，由 Gemini 对话上下文在后续调用中显式传入该项目路径（或活跃 `task_id`），多聊天窗口互不串台。Git 子目录默认可原地编辑，快照仅限该子目录，Worktree 模式则须使用仓库根目录。任务创建后切回只读仍可读取、审阅、收尾；移出白名单暂停访问并停止自动回收，重新加入后可收尾。配置热更新只影响新建任务的模式，既有原地任务仍自动复用。
 
 `isolation` 的五个可选配置（旧的两个必填键无需改动）：
 

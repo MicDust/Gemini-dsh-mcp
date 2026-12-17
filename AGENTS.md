@@ -128,7 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 
 ### Step 7：按需配置工作区白名单与加固（可选）
 
-- 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改，内含 `enable_pwsh` 与 `paths`）或 `allowed_workspaces.read_only`（只读不改，内含 `enable_pwsh` 与 `paths`），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。
+- 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改，内含 `enable_pwsh` 与 `paths`）或 `allowed_workspaces.read_only`（只读不改，内含 `enable_pwsh` 与 `paths`），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。可选配置 `default_workspace`（须已存在、非禁入且位于白名单内，热生效）作为未指定项目时 `dsh_inspect` / `dsh_edit` / `dsh_pwsh` / `dsh_codegraph` 的默认工作空间。
 - `dsh_skill` 默认只读接入 `~/.agents/skills` 及指定白名单工作区的 `.agents/skills`，不执行脚本；`skills.user_dir` 禁止指向 `.claude/.codex/.dsh` 等禁入目录，目录联接与软链也不能绕过物理路径校验。
 - 默认暴露 8 个基础工具。任一档开启 `enable_pwsh` 增加 3 个命令工具，开启 `ghost.enabled` 增加免弹窗的 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认的 `dsh_ghost_act`。全部开启时最多 13 个工具，其中最多 8 个只读、5 个需确认。
 - `config.yaml` 的 `ghost.enabled` 与 `ghost.allow_actions` 默认关闭。`ghost.binary` 默认 `~/.agents/tools/ghost/ghost-mcp.exe`，必须在桥接目录、托管区和任何工作区白名单之外。`call_timeout_ms` 默认为 25000，`idle_shutdown_minutes` 默认为 10（0 关闭空闲回收），`max_image_kb` 默认为 1536。桥接固定 `GHOST_SHELL=off` 和 `GHOST_FOCUS_POLICY=background`，禁止通过 Ghost 启动程序、使用 Shell、读取剪贴板、操控浏览器或直接发网络请求。截图可能携带用户的本机隐私并传到 Gemini 云端，敏感窗口使用 `include_images=false`。

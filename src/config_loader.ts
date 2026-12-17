@@ -34,6 +34,7 @@ const schema = z.object({
   }).strict().nullish(),
   server: z.object({ host: z.enum(["127.0.0.1", "::1"]), port: z.number().int().min(1).max(65535), public_base_url: z.string() }),
   allowed_workspaces: z.union([z.array(z.string().min(1)), z.object({ read_write: workspaceGroupSchema, read_only: workspaceGroupSchema }).strict()]),
+  default_workspace: z.string().nullish(),
   security: z.object({ blocked_file_patterns: z.array(z.string()), history_scope: z.enum(["allowed_only", "all"]), enable_pwsh: z.boolean().optional() }),
   isolation: z.object({
     worktree_root: z.string().min(1), branch_prefix: z.string().regex(/^task\/[A-Za-z0-9_-]+$/),
@@ -223,7 +224,27 @@ export function requireWorkspace(config: BridgeConfig, requested: string): strin
   const physical = realPathAllowMissing(expandPath(requested));
   if (isForbiddenWorkspacePath(physical, config.projectRoot)) throw new BridgeError("WORKSPACE_FORBIDDEN", "该目录属于硬性禁入目录。");
   if (!config.allowed_workspaces.some(root => isWithin(root, physical))) throw new BridgeError("WORKSPACE_DENIED", "该工作区尚未加入 config.yaml 的 allowed_workspaces。");
-  return fs.realpathSync.native(physical);
+  let real: string;
+  try {
+    real = fs.realpathSync.native(physical);
+    if (!fs.statSync(real).isDirectory()) throw new BridgeError("WORKSPACE_INVALID", "工作区路径必须为已存在的目录。");
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new BridgeError("WORKSPACE_INVALID", "工作区目录不存在或不是目录，请检查本机路径。");
+    throw error;
+  }
+  return real;
+}
+export function resolveWorkspace(config: BridgeConfig, requested?: string): { root: string; usedDefault: boolean } {
+  if (requested !== undefined) {
+    if (!requested.trim()) throw new BridgeError("WORKSPACE_INVALID", "workspace 不能为空白字符串；如需使用默认工作空间请省略 workspace 参数。");
+    return { root: requireWorkspace(config, requested), usedDefault: false };
+  }
+  if (!config.default_workspace) {
+    throw new BridgeError("ARGUMENT_REQUIRED", "未提供 workspace（或 task_id）且尚未在 config.yaml 配置 default_workspace；请先调用 workspace_list 选择工作区，或在 config.yaml 中配置 default_workspace。");
+  }
+  return { root: requireWorkspace(config, config.default_workspace), usedDefault: true };
 }
 // 目录权限按显式条目的最长路径匹配；同长度只读优先。
 export function workspaceAccess(config: Pick<BridgeConfig, "allowed_workspaces" | "writable_workspaces" | "readonly_workspaces">, physicalPath: string): WorkspaceAccess | undefined {
@@ -320,6 +341,17 @@ export class ConfigLoader {
       const overlap = requestedWritable.some(root => readonlyKeys.has(normalizedPath(root)));
       const writableRoots = requestedWritable.filter(root => !readonlyKeys.has(normalizedPath(root)));
       const roots = [...new Map([...readonlyRoots, ...writableRoots].map(root => [normalizedPath(root), root])).values()];
+      let defaultWorkspace: string | undefined;
+      const rawDefaultWorkspace = raw.default_workspace?.trim();
+      if (rawDefaultWorkspace) {
+        const expandedDefault = expandPath(rawDefaultWorkspace);
+        if (isForbiddenWorkspacePath(expandedDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 属于硬性禁入目录，请修正配置。");
+        if (!fs.existsSync(expandedDefault) || !fs.statSync(expandedDefault).isDirectory()) throw new BridgeError("DEFAULT_WORKSPACE_INVALID", "default_workspace 必须为已存在的目录。");
+        const physicalDefault = fs.realpathSync.native(expandedDefault);
+        if (isForbiddenWorkspacePath(physicalDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 指向硬性禁入目录，请修正配置。");
+        if (!roots.some(root => isWithin(root, physicalDefault))) throw new BridgeError("DEFAULT_WORKSPACE_NOT_ALLOWED", "default_workspace 必须位于 allowed_workspaces（read_write 或 read_only）白名单内。");
+        defaultWorkspace = physicalDefault;
+      }
       const worktreeRoot = assertStoreRoot({ projectRoot: this.root, allowed_workspaces: roots, isolation: { worktree_root: raw.isolation.worktree_root } });
       const worktreeWorkspaces = normalizeRoots(raw.isolation.worktree_workspaces ?? []);
       if (worktreeWorkspaces.some(item => !writableRoots.some(root => isWithin(root, item)) || workspaceAccess({ allowed_workspaces: roots, writable_workspaces: writableRoots, readonly_workspaces: readonlyRoots }, item) !== "read-write")) throw new BridgeError("WORKTREE_WORKSPACE_INVALID", "强制 Worktree 的目录必须位于可读可改白名单内，且不能属于只读档。");
@@ -353,6 +385,7 @@ export class ConfigLoader {
         allowed_workspaces: Object.freeze(roots),
         writable_workspaces: Object.freeze(writableRoots),
         readonly_workspaces: Object.freeze(readonlyRoots),
+        ...(defaultWorkspace ? { default_workspace: defaultWorkspace } : {}),
         pwsh_access: tierPwsh,
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
         // 保留逻辑路径，子进程每次启动时都要重新检查目录联接和软链接的实际目标。
