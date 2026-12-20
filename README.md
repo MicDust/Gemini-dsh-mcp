@@ -3,7 +3,42 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 ---
 # Gemini Desktop ↔ 本地 DSH 零额度 MCP 桥接服务
 
-让官方 **Google Gemini Desktop**（使用网页端 Gemini 订阅额度充当唯一思考大脑）通过 **OAuth 2.1 + Tailscale Funnel 免费 HTTPS** 驱动本机 **DeepSeek Harness (`dsh`)** 文件工具与历史检索。工作区分为“可读可改”和“只读不改”：默认原地修改立即生效，同工作区自动复用任务、无需显式收尾；逐文件备份支持撤销，Git 另存编辑前私有快照。需要隔离时可配置外部 Worktree。**0 DeepSeek Token 消耗，无需配置大模型 API Key**。
+**已经有 Gemini 订阅？让它直接动手改你电脑上的文件——不用再为 API 额度付一分钱。**
+
+在 Gemini Desktop 里说一句「帮我把这个函数改了」，它就能读取、编辑你授权目录里的本地文件，改错了还能一键撤销。思考用的是你订阅里已经包含的 Gemini 额度，本地只跑一个零额度的工具运行时：**0 DeepSeek Token 消耗，无需配置任何大模型 API Key**。
+
+<!-- 建议在此放一张截图或 10 秒 GIF：Gemini Desktop 中调用工具改文件的实际画面 -->
+
+## 适合谁
+
+- 已经在用 **Google Gemini Desktop**（网页端订阅），不想再为编程 API 额外付费的人
+- 想让云端 Gemini 真正读写本地项目文件，而不是只能粘贴代码片段的人
+- 在意安全边界：只开放你白名单里的目录，只读/可改分档，改动可撤销
+
+不适合：没有 Gemini 订阅、或需要完全离线本地推理的人——本桥接的思考大脑是 Google 云端 Gemini（数据边界见下方隐私提示）。
+
+## 一键安装（推荐，约 5 分钟）
+
+下载或 `git clone` 本仓库后，在项目根目录打开你常用的编程 Agent（**Claude Code / Codex / Antigravity / Cursor / Windsurf** 等），复制发送下面这段话，Agent 会全自动完成环境检查、编译测试、零额度环境初始化、隧道配置与证书预热（仅在需要你登录账号和粘贴本机审批密钥时停下请你点选）：
+
+```text
+请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十二大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
+```
+
+> 前置条件：Windows 10/11 64-bit、Node.js >= 24、Git、DeepSeek Harness CLI (`dsh`)、Tailscale（免费 Personal 计划即可）。不想用 Agent 的，见下方人工安装步骤。
+> Agent 专用执行规范与完整排障细节见 **[AGENTS.md](./AGENTS.md)**。
+
+## 核心特性
+
+- **0 额外开销**：Tailscale 免费计划提供公网 HTTPS 与自动证书；本地 `dsh` 以零额度 profile 运行，全部大模型与外联插件禁用，不碰你日常的配置。
+- **两档权限**：`read_only` 只看不改，`read_write` 才能编辑；命令执行（PowerShell）单独开关，配置保存即热生效。
+- **改错了能撤销**：默认原地修改立即生效，每份文件改前自动备份，`discard` 一键还原；Git 仓库另存编辑前私有快照，不动你的索引、分支和 stash。
+- **需要隔离时有隔离**：可选 Git Worktree 模式，在外部副本里改，确认后再合并。
+- **敏感文件双端拦截**：`.env`、密钥文件、`.git` 等默认禁入禁出，磁盘根目录、用户主目录、凭据目录硬性封锁。
+- **历史对话可检索**：本地 `dsh` 会话历史只读检索，自动脱敏密钥令牌。
+- **OAuth 2.1 网关按 Google 云端实测调优**：首次绑定后自动收紧新客户端注册，令牌轮换、过期清理、防爆破一应俱全（细节见 DESIGN.md）。
+
+---
 
 ## 重要数据边界与隐私提示
 
@@ -12,31 +47,6 @@ title: Gemini Desktop ↔ Local DSH Zero-LLM MCP Bridge
 >
 > 1. 敏感文件名黑名单（`.env`、`*.key` 等）与输出脱敏正则仅是防误漏护栏，**请勿将存放商业机密或未规范存放密钥的目录加入 `config.yaml` 白名单**。
 > 2. 若开启 `enable_pwsh`，Windows `WRITE_RESTRICTED` 沙盒**仅限制写入，不限制读取当前 Windows 账户的其他文件并联网**；在不可信仓库中还存在恶意提示注入诱导读取并外传文件的风险，请仅在完全信任的工作区按需开启。
-
----
-
-## 一键交给 AI Agent 自动安装（推荐）
-
-下载或 `git clone` 本仓库后，在项目根目录打开你常用的编程 Agent（**Claude Code / Codex / Antigravity / Cursor / Windsurf** 等），直接复制发送下面这段话即可由 Agent 全自动完成环境检查、编译测试、零额度环境初始化、隧道配置与证书预热（仅在需要你登录账号和粘贴本机审批密钥时停下请你点选）：
-
-```text
-请先完整阅读当前仓库根目录的 AGENTS.md，严格按其中的安全红线、7 步自动化安装流水线和十二大避坑指南帮我在本机完成 gemini-dsh-bridge 的安装、测试、零额度 dsh profile 初始化、Tailscale Funnel 公网 HTTPS 预热与正式桥接服务启动，并在需要我本人网页登录或粘贴本机 .env 审批密钥时给出明确提示。全程不要在对话或日志中输出 .env 里的任何密钥明文。
-```
-
-> Agent 专用执行规范与完整排障细节见 **[AGENTS.md](./AGENTS.md)**。
-
----
-
-## 核心特性
-
-- **0 额外开销 & 0 DeepSeek 额度**：Tailscale Personal 免费计划提供 `*.ts.net` 公网 HTTPS 与自动签发 TLS 证书；`config/bridge.patch.yml` 在独立 `gemini-bridge` profile 下彻底禁用全部 14 个大模型、联网、遥测、外部 MCP、任务唤醒和持久化插件，`dsh` 仅作为本地纯内存工具与沙盒运行时工作，绝不触碰你日常使用的 `desktop` profile。
-- **两档权限与分档命令控制**：`read_only` 只允许查阅文件，`read_write` 才能创建编辑任务；两档可在各自块内独立配置 `enable_pwsh` 控制 PowerShell 执行权限（嵌套条目按最长路径匹配，同路径只读优先）。配置热加载失败时保留旧快照供读取，同时熔断编辑与命令。
-- **默认原地直改与双兜底**：Git 根目录及子目录、普通或无提交目录均支持 `edit` / `write` / 宿主级 `delete`，改动立即可见。首次触碰保存原始字节到外部 `inplace-<id>/blobs/`，删除还记录原目录结构。`discard` 的唯一还原来源是逐文件备份；Git 私有快照 `refs/gemini/snap/<id>` 只供审阅与人工恢复，包含编辑前已有未提交改动，不改变真实索引、HEAD、分支或 stash，也不执行过滤器与钩子。
-- **隐式任务与自动回收**：同工作区不传 `task_id` 自动复用原地任务，父子目录仍互斥。无需调用 `dsh_finish`；默认闲置 48 小时或总备份超过 256 MiB 时自动按 `keep` 收尾，保留改动并清理备份，**之后不能再 discard**。后台作业、使用中的锁、移出白名单和配置错误会阻止回收。
-- **可选 Git Worktree 隔离**：`git_mode: worktree` 或 `worktree_workspaces` 为有提交的 Git 根目录开启外部隔离副本，固定真实 `gitdir` 并禁用钩子等执行入口。此模式仍须显式收尾：`keep` 生成快照分支但不合并，`discard` 清理副本与分支。
-- **敏感路径与凭据双端拦截**：硬性禁入磁盘根目录、用户主目录、`~/.dsh`、`~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini` 与桥接自身目录；入参与搜索结果过滤 `.env`、`*.pem`、`*.key`、`.credentials.yaml`、`*secret*`、`.git/**`，审计仅记录元数据与耗时。仓库默认提交的 `config.yaml` 保持空白名单与命令关闭；部署前请在本机按实际授权填写。
-- **全版本多帧 Zstd 历史只读检索**：原生支持逐帧解码 `~/.dsh/sessions` 下的多帧 `.jsonl.zstd` 与 `.jsonl`（`v0~v4+` 自动取最高版本去重、容忍尾部未刷盘残缺帧），自动折叠长思考过程并对密钥令牌做 `[REDACTED]` 脱敏。
-- **针对 Google 云端实测调优的 OAuth 2.1 网关**：内置 RFC 9728 资源发现、RFC 8414 授权服务发现、RFC 7591 动态客户端注册（DCR）、PKCE `S256`、默认 **4 小时访问令牌 + 30 天滑动刷新令牌单次轮换**、**首次绑定完成后自动收紧新客户端注册**、**15 分钟自动清理过期未激活客户端**、可配置安全白名单回调正则、磁盘仅存 SHA-256 哈希、全局审批互斥与指数退避防爆破；启动时自动校验 Node.js / `@modelcontextprotocol/sdk` / `dsh` 版本与接口契约，已原生兼容 Google Gemini 动态回调地址格式、`client_secret_post/basic` 混合换票及 Edge 隐私防跟踪策略。
 
 ---
 
