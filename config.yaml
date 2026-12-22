@@ -42,6 +42,46 @@ oauth:
   # allowed_redirect_uri_patterns:
   #   - "^https://oauth-redirect(?:-(?:sandbox|test))?\\.googleusercontent\\.com/(?:r|a)/user_bound_custom-mcp-[a-f0-9]{16,64}$"
 
+# 受控构建与测试执行器默认关闭。启用后可配置固定 argv 配方（无 Shell），
+# trust: "host" 仅允许在 read_write 可写工作区执行，并自动剔除桥接密钥与提炼编译错误。
+build:
+  enabled: false
+  default_foreground_ms: 25000
+  max_concurrent: 2
+  profiles: {}
+  # 示例：
+  #   cmake-msvc:
+  #     trust: "host"
+  #     description: "CMake + MSVC x64 增量构建"
+  #     workdir_rel: "."
+  #     msvc_arch: "x64"
+  #     outputs: ["build"]
+  #     allow_target: true
+  #     steps:
+  #       configure: ["cmake", "-S", ".", "-B", "build"]
+  #       build: ["cmake", "--build", "build", "--config", "Release"]
+  #       test: ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"]
+  workspace_profiles: {}
+
+# 零重绑外部本地 MCP 双通道网关默认关闭。启用后通过固定 Schema 的 dsh_mcp（只读）与 dsh_mcp_act（需确认）接入本地 MCP，
+# 后续在 servers 中增删服务只需热保存 config.yaml，无需在 Gemini Desktop 重新绑定 OAuth。
+mcp_gateway:
+  enabled: false
+  allow_actions: false
+  call_timeout_ms: 25000
+  idle_shutdown_minutes: 10
+  max_image_kb: 1536
+  servers: {}
+  # 示例：
+  #   sqlite-docs:
+  #     enabled: true
+  #     transport: "stdio" # 或 "streamable-http"（非本机 URL 须 allow_remote_http: true 且 HTTPS）
+  #     command: "C:/Tools/mcp/sqlite-mcp.exe"
+  #     args: ["--db", "C:/Data/docs.db"]
+  #     env_from: []
+  #     allow_read: ["query", "list_tables"]
+  #     allow_write: []
+
 # 本机 Ghost 桌面观察与交互默认关闭。启用观察后，仍需单独启用人工确认的桌面交互。
 # 可执行文件须放在桥接目录、托管区和所有白名单工作区之外。
 ghost:

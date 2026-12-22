@@ -175,12 +175,12 @@ export function assertDshCompatibility(context: DshContext, options: DshCompatOp
   if (!parsed) {
     throw new BridgeError("COMPAT_DSH_UNSUPPORTED", `无法解析当前 dsh 版本号（${rawVersion}），请核查 dsh 安装环境。`);
   }
-  if (parsed.major === 0 && (parsed.minor < 1 || (parsed.minor === 1 && parsed.patch < 5))) {
-    throw new BridgeError("COMPAT_DSH_UNSUPPORTED", `检测到过旧的 dsh 版本（${rawVersion}），桥接要求 >= 0.1.5-rc.1。`);
+  if (parsed.major === 0 && parsed.minor < 3) {
+    throw new BridgeError("COMPAT_DSH_UNSUPPORTED", `检测到过旧的 dsh 版本（${rawVersion}），桥接已升级至 dsh 0.3.x 批量工具与作业契约，要求 >= 0.3.0-rc.1。`);
   }
-  if (parsed.major >= 1 || (parsed.major === 0 && parsed.minor >= 2)) {
+  if (parsed.major >= 1 || (parsed.major === 0 && parsed.minor >= 4)) {
     const strict = options.strict ?? (process.env.DSH_BRIDGE_STRICT_COMPAT === "1");
-    const message = `检测到高于已验证系列（0.1.x）的 dsh 版本（${rawVersion}），请确认插件接口与安全边界仍兼容；如需强制拦截请设置 DSH_BRIDGE_STRICT_COMPAT=1。`;
+    const message = `检测到高于已验证系列（0.3.x）的 dsh 版本（${rawVersion}），请确认插件接口与安全边界仍兼容；如需强制拦截请设置 DSH_BRIDGE_STRICT_COMPAT=1。`;
     if (strict) {
       throw new BridgeError("COMPAT_DSH_UNSUPPORTED", message);
     }

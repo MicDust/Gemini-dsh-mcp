@@ -4,7 +4,9 @@ import { redact } from "./common.js";
 
 export function summarizeArguments(args: Record<string, unknown>): Record<string, unknown> {
   const summary: Record<string, unknown> = {};
-  if (typeof args.tool === "string" && /^ghost_[a-z_]{1,35}$/.test(args.tool)) summary.tool = args.tool;
+  if (typeof args.tool === "string" && /^[A-Za-z0-9_.:/-]{1,64}$/.test(args.tool)) summary.tool = args.tool;
+  if (typeof args.action === "string") summary.action = args.action;
+  if (typeof args.server === "string") summary.server = args.server;
   if (typeof args.include_images === "boolean") summary.include_images = args.include_images;
   if (typeof args.arguments_json === "string") {
     const bytes = Buffer.byteLength(args.arguments_json);
@@ -17,9 +19,11 @@ export function summarizeArguments(args: Record<string, unknown>): Record<string
         }
       } catch { /* 无效 JSON 只保留字节数。 */ }
     }
-    return summary;
+    return JSON.parse(redact(JSON.stringify(summary))) as Record<string, unknown>;
   }
-  for (const key of ["workspace", "task_id", "job_id", "action", "name", "session_id", "file_path", "page", "offset", "limit"]) if (args[key] !== undefined) summary[key] = args[key];
+  for (const key of ["workspace", "task_id", "job_id", "action", "name", "session_id", "file_path", "page", "offset", "limit", "server", "profile", "step", "target", "verify_profile", "verify_step", "max_calls"]) if (args[key] !== undefined) summary[key] = args[key];
+  if (typeof args.patch === "string") summary.patch_bytes = Buffer.byteLength(args.patch);
+  if (typeof args.script === "string") summary.script_bytes = Buffer.byteLength(args.script);
   if (Array.isArray(args.ops)) summary.ops = args.ops.map(value => {
     const op = value && typeof value === "object" ? value as Record<string, unknown> : {};
     return { kind: op.kind, file_path: op.file_path, offset: op.offset, limit: op.limit, ...(op.recursive === undefined ? {} : { recursive: op.recursive }) };

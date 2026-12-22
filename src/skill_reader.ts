@@ -126,6 +126,9 @@ function findSkill(config: BridgeConfig, name: string, workspace?: string): Skil
   if (!skill.modelInvocable) throw new BridgeError("SKILL_NOT_INVOCABLE", "该技能已标记为禁止模型自动调用（disable-model-invocation）。");
   return skill;
 }
+export function scanSkillCatalog(config: BridgeConfig, workspace?: string): Catalog {
+  return scanSkills(config, workspace);
+}
 export function listSkills(config: BridgeConfig, options: { workspace?: string; query?: string; page?: number }): string {
   const catalog = scanSkills(config, options.workspace), query = options.query?.trim() ?? "";
   const available = [...catalog.skills.values()].filter(skill => skill.modelInvocable);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, GhostSettings, IsolationSettings, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, BuildProfileConfig, BuildSettings, BuildStepName, GhostSettings, IsolationSettings, McpGatewaySettings, McpServerConfig, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, validateRedirectPattern } from "../scripts/oauth_core.mjs";
 
@@ -18,7 +18,71 @@ const ghostDefaults = {
   enabled: false, allow_actions: false, binary: "~/.agents/tools/ghost/ghost-mcp.exe",
   call_timeout_ms: 25000, idle_shutdown_minutes: 10, max_image_kb: 1536
 } satisfies GhostSettings;
+const buildDefaults: BuildSettings = Object.freeze({
+  enabled: false,
+  default_foreground_ms: 25000,
+  max_concurrent: 2,
+  profiles: Object.freeze({}),
+  workspace_profiles: Object.freeze({})
+});
+const mcpGatewayDefaults: McpGatewaySettings = Object.freeze({
+  enabled: false,
+  allow_actions: false,
+  call_timeout_ms: 25000,
+  idle_shutdown_minutes: 10,
+  max_image_kb: 1536,
+  servers: Object.freeze({})
+});
+const PROFILE_NAME_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const FORBIDDEN_BUILD_ENV_KEYS = new Set([
+  "COMSPEC", "SYSTEMROOT", "WINDIR", "PATHEXT",
+  "ADMIN_APPROVAL_SECRET", "OAUTH_CLIENT_SECRET", "OAUTH_CLIENT_ID",
+  "STATIC_BEARER_TOKEN", "AUTH_MODE", "PUBLIC_BASE_URL", "BRIDGE_HOST", "BRIDGE_PORT"
+]);
+const buildProfileSchema = z.object({
+  trust: z.enum(["host", "sandbox"]).default("host"),
+  description: z.string().max(240).optional(),
+  workdir_rel: z.string().max(512).default("."),
+  msvc_arch: z.enum(["x64", "x86", "arm64"]).optional(),
+  env_script: z.string().min(1).max(1024).optional(),
+  env: z.record(z.string().min(1).max(128), z.string().max(4096)).default({}),
+  outputs: z.array(z.string().min(1).max(256)).default(["build"]),
+  allow_target: z.boolean().default(false),
+  steps: z.object({
+    configure: z.array(z.string().min(1).max(1024)).min(1).max(64).optional(),
+    build: z.array(z.string().min(1).max(1024)).min(1).max(64).optional(),
+    test: z.array(z.string().min(1).max(1024)).min(1).max(64).optional(),
+    clean: z.array(z.string().min(1).max(1024)).min(1).max(64).optional()
+  }).strict()
+}).strict();
+const mcpServerSchema = z.object({
+  enabled: z.boolean().default(true),
+  transport: z.enum(["stdio", "streamable-http"]),
+  description: z.string().max(240).optional(),
+  command: z.string().min(1).max(1024).optional(),
+  args: z.array(z.string().max(2048)).max(64).default([]),
+  env_from: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128)).max(32).default([]),
+  url: z.string().url().max(1024).optional(),
+  allow_remote_http: z.boolean().default(false),
+  allow_read: z.array(z.string().min(1).max(128)).max(128).default([]),
+  allow_write: z.array(z.string().min(1).max(128)).max(128).default([])
+}).strict();
 const schema = z.object({
+  build: z.object({
+    enabled: z.boolean().default(buildDefaults.enabled),
+    default_foreground_ms: z.number().int().min(1000).max(35000).default(buildDefaults.default_foreground_ms),
+    max_concurrent: z.number().int().min(1).max(8).default(buildDefaults.max_concurrent),
+    profiles: z.record(z.string().regex(PROFILE_NAME_REGEX).max(64), buildProfileSchema).default({}),
+    workspace_profiles: z.record(z.string().min(1).max(1024), z.array(z.string().regex(PROFILE_NAME_REGEX).max(64)).max(32)).default({})
+  }).strict().nullish(),
+  mcp_gateway: z.object({
+    enabled: z.boolean().default(mcpGatewayDefaults.enabled),
+    allow_actions: z.boolean().default(mcpGatewayDefaults.allow_actions),
+    call_timeout_ms: z.number().int().min(1000).max(40000).default(mcpGatewayDefaults.call_timeout_ms),
+    idle_shutdown_minutes: z.number().int().min(0).max(1440).default(mcpGatewayDefaults.idle_shutdown_minutes),
+    max_image_kb: z.number().int().min(64).max(4096).default(mcpGatewayDefaults.max_image_kb),
+    servers: z.record(z.string().regex(PROFILE_NAME_REGEX).max(64), mcpServerSchema).default({})
+  }).strict().nullish(),
   ghost: z.object({
     enabled: z.boolean().default(ghostDefaults.enabled),
     allow_actions: z.boolean().default(ghostDefaults.allow_actions),
@@ -78,6 +142,12 @@ export function expandPath(value: string, env: NodeJS.ProcessEnv = process.env):
 export function ghostSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = process.env): GhostSettings {
   return config.ghost ?? Object.freeze({ ...ghostDefaults, binary: expandPath(ghostDefaults.binary, env) });
 }
+export function buildSettings(config: BridgeConfig): BuildSettings {
+  return config.build ?? buildDefaults;
+}
+export function mcpGatewaySettings(config: BridgeConfig): McpGatewaySettings {
+  return config.mcp_gateway ?? mcpGatewayDefaults;
+}
 export function skillSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = process.env): SkillSettings {
   if (config.skills) return config.skills;
   return Object.freeze({
@@ -128,35 +198,45 @@ export function realPathAllowMissing(value: string): string {
     }
   }
 }
-export function validateGhostBinaryPath(
+export function validateExternalBinaryPath(
   rawBinary: string,
   context: { projectRoot: string; allowedWorkspaces: readonly string[]; worktreeRoot: string },
+  extensions: readonly string[],
+  errorPrefix: string,
+  label: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   let physical: string, home: string, roots: string[];
   const drivePath = /^[A-Za-z]:[\\/]/;
+  const normalizedExts = extensions.map(ext => ext.toLowerCase());
   try {
     if (!drivePath.test(rawBinary) && !/^(?:~[\\/]|%[^%\\/]+%)/.test(rawBinary)) throw new Error();
     const expanded = substitutePath(rawBinary, env);
-    // 路径规范化会消去上级跳转，须先检查变量展开后的原始段。
-    if (!drivePath.test(expanded) || path.win32.extname(expanded).toLowerCase() !== ".exe") throw new Error();
+    if (!drivePath.test(expanded) || !normalizedExts.includes(path.win32.extname(expanded).toLowerCase())) throw new Error();
     validateSegments(expanded);
     if (/[<>"|?*\x00-\x1f]/.test(expanded)
       || expanded.split(/[\\/]/).some(segment => /^(?:CONIN\$|CONOUT\$|COM[¹²³]|LPT[¹²³])(?:\.|$)/i.test(segment))) throw new Error();
     physical = realPathAllowMissing(expandPath(rawBinary, env));
     validateSegments(physical);
-    if (!drivePath.test(physical) || path.win32.extname(physical).toLowerCase() !== ".exe") throw new Error();
+    if (!drivePath.test(physical) || !normalizedExts.includes(path.win32.extname(physical).toLowerCase())) throw new Error();
     home = realPathAllowMissing(env.USERPROFILE ?? os.homedir());
     roots = [context.projectRoot, context.worktreeRoot, ...context.allowedWorkspaces].map(realPathAllowMissing);
   } catch {
-    throw new BridgeError("GHOST_BINARY_INVALID", "Ghost 路径必须指向本机盘符下的 .exe 文件，且不得包含上级跳转、设备路径或无效链接。");
+    throw new BridgeError(`${errorPrefix}_BINARY_INVALID`, `${label} 路径必须指向本机盘符下的 ${normalizedExts.join("/")} 文件，且不得包含上级跳转、设备路径或无效链接。`);
   }
   const parent = path.dirname(physical);
   if (normalizedPath(parent) === normalizedPath(path.parse(physical).root) || normalizedPath(parent) === normalizedPath(home)
     || roots.some(root => isWithin(root, physical) || isWithin(parent, root))) {
-    throw new BridgeError("GHOST_BINARY_FORBIDDEN", "Ghost 可执行文件不得位于桥接目录、托管区或任何白名单工作区内，防止通过工作区修改替换二进制绕过沙盒。");
+    throw new BridgeError(`${errorPrefix}_BINARY_FORBIDDEN`, `${label} 可执行文件不得位于桥接目录、托管区或任何白名单工作区内，防止通过工作区修改替换二进制绕过沙盒。`);
   }
   return physical;
+}
+export function validateGhostBinaryPath(
+  rawBinary: string,
+  context: { projectRoot: string; allowedWorkspaces: readonly string[]; worktreeRoot: string },
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  return validateExternalBinaryPath(rawBinary, context, [".exe"], "GHOST", "Ghost", env);
 }
 export function resolveContainedPath(rootDir: string, targetPath: string, options: { mustExist?: boolean } = {}): string {
   validateSegments(targetPath);
@@ -379,6 +459,148 @@ export class ConfigLoader {
         if (!fs.existsSync(physical)) missingGhost = physical;
         else if (!fs.statSync(physical).isFile()) throw new BridgeError("GHOST_BINARY_INVALID", "Ghost 路径必须指向普通可执行文件。");
       }
+      const buildRaw = raw.build ?? buildDefaults;
+      const validatedProfiles: Record<string, BuildProfileConfig> = {};
+      for (const [profileName, profile] of Object.entries(buildRaw.profiles)) {
+        if (profile.msvc_arch && profile.env_script) {
+          throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 不能同时设置 msvc_arch 与 env_script。`);
+        }
+        const stepEntries = Object.entries(profile.steps).filter(([, argv]) => Array.isArray(argv) && argv.length > 0);
+        if (stepEntries.length === 0) {
+          throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 至少需要定义一个 steps 命令数组。`);
+        }
+        for (const [, argv] of stepEntries) {
+          if (argv.some(item => item.includes("\0") || /[\r\n]/.test(item))) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 的步骤参数不得包含空字符或换行符。`);
+          }
+        }
+        const relCheck = profile.workdir_rel.replace(/\\/g, "/");
+        if (path.isAbsolute(profile.workdir_rel) || relCheck.split("/").includes("..") || relCheck.includes(":")) {
+          throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 的 workdir_rel 必须为工作区内的安全相对路径。`);
+        }
+        for (const out of profile.outputs) {
+          const outNorm = out.replace(/\\/g, "/");
+          if (path.isAbsolute(out) || outNorm.split("/").includes("..") || outNorm.includes(":") || outNorm === ".") {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 的 outputs 项（${out}）必须为工作区内安全的相对子目录。`);
+          }
+        }
+        for (const key of Object.keys(profile.env)) {
+          const upper = key.toUpperCase();
+          if (FORBIDDEN_BUILD_ENV_KEYS.has(upper) || upper.startsWith("DSH_")) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 不允许覆盖受保护环境变量：${key}。`);
+          }
+        }
+        let envScript: string | undefined;
+        if (profile.env_script) {
+          envScript = validateExternalBinaryPath(
+            profile.env_script,
+            { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot },
+            [".bat", ".cmd"],
+            "BUILD_ENV_SCRIPT",
+            `构建环境脚本(${profileName})`
+          );
+        }
+        const frozenSteps: Partial<Record<BuildStepName, readonly string[]>> = {};
+        for (const [stepName, argv] of stepEntries) {
+          frozenSteps[stepName as BuildStepName] = Object.freeze([...argv]);
+        }
+        validatedProfiles[profileName] = Object.freeze({
+          trust: profile.trust,
+          ...(profile.description ? { description: profile.description } : {}),
+          workdir_rel: profile.workdir_rel,
+          ...(profile.msvc_arch ? { msvc_arch: profile.msvc_arch } : {}),
+          ...(envScript ? { env_script: envScript } : {}),
+          env: Object.freeze({ ...profile.env }),
+          outputs: Object.freeze([...profile.outputs]),
+          allow_target: profile.allow_target,
+          steps: Object.freeze(frozenSteps)
+        });
+      }
+      const validatedWorkspaceProfiles: Record<string, readonly string[]> = {};
+      for (const [rawWs, profileList] of Object.entries(buildRaw.workspace_profiles)) {
+        const expandedWs = expandPath(rawWs);
+        if (isForbiddenWorkspacePath(expandedWs, this.root)) {
+          throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 包含禁入目录：${rawWs}`);
+        }
+        const physicalWs = fs.existsSync(expandedWs) ? fs.realpathSync.native(expandedWs) : realPathAllowMissing(expandedWs);
+        if (!roots.some(root => isWithin(root, physicalWs))) {
+          throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 路径必须位于 allowed_workspaces 内：${rawWs}`);
+        }
+        for (const name of profileList) {
+          if (!Object.hasOwn(validatedProfiles, name)) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 引用了未定义的配方：${name}`);
+          }
+        }
+        validatedWorkspaceProfiles[physicalWs] = Object.freeze([...new Set(profileList)]);
+      }
+      const buildSnapshot: BuildSettings = Object.freeze({
+        enabled: buildRaw.enabled,
+        default_foreground_ms: buildRaw.default_foreground_ms,
+        max_concurrent: buildRaw.max_concurrent,
+        profiles: Object.freeze(validatedProfiles),
+        workspace_profiles: Object.freeze(validatedWorkspaceProfiles)
+      });
+
+      const mcpRaw = raw.mcp_gateway ?? mcpGatewayDefaults;
+      const validatedServers: Record<string, McpServerConfig> = {};
+      for (const [serverName, srv] of Object.entries(mcpRaw.servers)) {
+        if (srv.transport === "stdio") {
+          if (!srv.command) throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName}（stdio）必须配置 command。`);
+          if (srv.enabled) {
+            validateExternalBinaryPath(
+              srv.command,
+              { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot },
+              [".exe"],
+              "MCP",
+              `外部 MCP(${serverName})`
+            );
+          }
+          const rootNorm = this.root.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+          for (const arg of srv.args) {
+            if (arg.includes("\0") || /[\r\n]/.test(arg)) throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 参数不得含空字符或换行。`);
+            const norm = arg.replace(/\\/g, "/").toLowerCase();
+            if (/(?:^|[\\/=\s])\.env(?:\.|$)/i.test(norm) || norm.includes(`${rootNorm}/data/`) || norm.includes(`${rootNorm}/.env`)) {
+              throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 参数不允许引用敏感凭据文件。`);
+            }
+          }
+        } else {
+          if (!srv.url) throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName}（streamable-http）必须配置 url。`);
+          const parsedUrl = new URL(srv.url);
+          if (parsedUrl.username || parsedUrl.password) {
+            throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 的 URL 不允许内嵌明文凭据。`);
+          }
+          const hostLower = parsedUrl.hostname.toLowerCase();
+          const isLoopback = hostLower === "127.0.0.1" || hostLower === "localhost" || hostLower === "::1" || hostLower === "[::1]";
+          if (!isLoopback) {
+            if (!srv.allow_remote_http || parsedUrl.protocol !== "https:") {
+              throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 的非本机 URL 必须显式设置 allow_remote_http: true 且使用 HTTPS。`);
+            }
+          } else if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+            throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 仅支持 http/https 协议。`);
+          }
+        }
+        validatedServers[serverName] = Object.freeze({
+          enabled: srv.enabled,
+          transport: srv.transport,
+          ...(srv.description ? { description: srv.description } : {}),
+          ...(srv.command ? { command: expandPath(srv.command) } : {}),
+          args: Object.freeze([...srv.args]),
+          env_from: Object.freeze([...srv.env_from]),
+          ...(srv.url ? { url: srv.url } : {}),
+          allow_remote_http: srv.allow_remote_http,
+          allow_read: Object.freeze([...srv.allow_read]),
+          allow_write: Object.freeze([...srv.allow_write])
+        });
+      }
+      const mcpSnapshot: McpGatewaySettings = Object.freeze({
+        enabled: mcpRaw.enabled,
+        allow_actions: mcpRaw.allow_actions,
+        call_timeout_ms: mcpRaw.call_timeout_ms,
+        idle_shutdown_minutes: mcpRaw.idle_shutdown_minutes,
+        max_image_kb: mcpRaw.max_image_kb,
+        servers: Object.freeze(validatedServers)
+      });
+
       const snapshot: BridgeConfig = {
         projectRoot: this.root, configPath: yamlPath,
         server: Object.freeze({ host, port, public_base_url: base.replace(/\/$/, "") }),
@@ -388,6 +610,8 @@ export class ConfigLoader {
         ...(defaultWorkspace ? { default_workspace: defaultWorkspace } : {}),
         pwsh_access: tierPwsh,
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
+        build: buildSnapshot,
+        mcp_gateway: mcpSnapshot,
         // 保留逻辑路径，子进程每次启动时都要重新检查目录联接和软链接的实际目标。
         ghost: Object.freeze({ ...ghostRaw, binary: expandPath(ghostRaw.binary) }),
         security: Object.freeze({ blocked_file_patterns: Object.freeze([...new Set([...REQUIRED_BLOCKS, ...raw.security.blocked_file_patterns])]), history_scope: raw.security.history_scope, enable_pwsh: Boolean(tierPwsh.read_write || tierPwsh.read_only) }),

@@ -8,7 +8,7 @@ import type { ConfigProvider } from "./types.js";
 import type { OAuthCore } from "../scripts/oauth_core.mjs";
 import { bearerExposureDenied, createOAuth, requestOriginAllowed } from "./oauth.js";
 import type { HttpInput, HttpOutput } from "./oauth.js";
-import { ToolBridge, descriptions, toolAnnotations, toolShapes } from "./tool_bridge.js";
+import { BRIDGE_MCP_INSTRUCTIONS, ToolBridge, descriptions, toolAnnotations, toolShapes } from "./tool_bridge.js";
 import { assertMcpSdkCompatibility, assertNodeCompatibility } from "./compat_check.js";
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpOutput => ({ status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }, body: JSON.stringify(body) });
@@ -61,6 +61,7 @@ export async function readHttpBody(request: http.IncomingMessage, limit = 2 * 10
 // 内存注入只替换传输层；鉴权、热配置、参数校验与业务入口仍走同一套实现。
 export function memoryMcpDispatch(bridge: ToolBridge, body: Record<string, unknown>): Promise<HttpOutput> {
   const id = body.id ?? null;
+  if (body.method === "initialize") return Promise.resolve(json(200, { jsonrpc: "2.0", id, result: { instructions: BRIDGE_MCP_INSTRUCTIONS } }));
   if (body.method === "tools/list") return Promise.resolve(json(200, { jsonrpc: "2.0", id, result: { tools: bridge.toolNames().map(name => ({ name, description: descriptions[name], annotations: toolAnnotations[name] })) } }));
   if (body.method === "tools/call") {
     const params = body.params as Record<string, unknown> | undefined;
@@ -129,7 +130,10 @@ export async function startHttpServer(getConfig: ConfigProvider, bridge: ToolBri
         const output = await gateway.route(input, async () => {
           const body = await readHttpBody(request, 2 * 1024 * 1024, true);
           const snapshot = getConfig();
-          const mcp = new McpServer({ name: buildMcpServerName({ publicBaseUrl: snapshot.server.public_base_url }), version: "0.1.0" });
+          const mcp = new McpServer(
+            { name: buildMcpServerName({ publicBaseUrl: snapshot.server.public_base_url }), version: "0.2.0" },
+            { instructions: BRIDGE_MCP_INSTRUCTIONS }
+          );
           const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
           const owned = { server: mcp, transport }; transports.add(owned);
           const aborted = () => { void transport.close().catch(() => console.warn("客户端断开时关闭传输失败。")); };

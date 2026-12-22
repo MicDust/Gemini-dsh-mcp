@@ -57,7 +57,7 @@ function Find-Plugin {
     if ($Value.PSObject.Properties.Name -contains 'id') { if ($Value.id -eq $Id) { $Value } }
     foreach ($Property in $Value.PSObject.Properties) { if ($Property.Value -is [pscustomobject] -or $Property.Value -is [System.Array]) { Find-Plugin $Property.Value $Id } }
 }
-$RequiredDisabledIds = @('llm-deepseek', 'llm-pi-ai', 'session-title-llm', 'web', 'web-search-deepseek', 'web-fetch-http', 'tool-web', 'session-telemetry-otel', 'tool-jobs', 'session-persistence-jsonl', 'session-query-sqlite', 'session-projection-cache', 'session-checkpoint-policy')
+$RequiredDisabledIds = @('llm-deepseek', 'llm-deepseek-account', 'llm-pi-ai', 'session-title-llm', 'web', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'tool-web', 'session-telemetry-otel', 'tool-jobs', 'session-persistence-jsonl', 'session-query-sqlite', 'session-projection-cache', 'session-checkpoint-policy', 'tool-registry-ptc')
 $OptionalDisabledIds = @('codegraph-mcp')
 foreach ($Id in ($RequiredDisabledIds + $OptionalDisabledIds)) {
     $IsOptional = $OptionalDisabledIds -contains $Id

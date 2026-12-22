@@ -5,6 +5,7 @@ export interface PwshAccess {
   readonly read_only: boolean;
 }
 export interface DshAgent {
+  readonly id: string;
   session: {
     header: { cwd: string };
     append(type: string, data: Record<string, unknown>): unknown;
@@ -15,10 +16,53 @@ export interface JobSnapshot {
   id: string;
   kind: string;
   label: string;
+  owner?: string;
+  outputLimitBytes?: number;
   status: "running" | "stopping" | "completed" | "killed" | "failed";
+  progress?: string;
   detail?: string;
+  exitCode?: number;
   startedAt: number;
   finishedAt?: number;
+  output?: {
+    readonly total: number;
+    readonly earliest: number;
+    readonly spillPaths?: readonly string[];
+  };
+}
+export interface DshJobChunk {
+  readonly at: number;
+  readonly text: string;
+  readonly channel?: "stdout" | "stderr" | "log";
+  readonly gapBefore?: true;
+}
+export interface DshJobRead {
+  readonly chunks: readonly DshJobChunk[];
+  readonly lossy: boolean;
+  readonly result?: string;
+  readonly job: JobSnapshot;
+}
+export type DshToolName = "read" | "write" | "edit" | "apply_patch" | "glob" | "grep" | "pwsh";
+export interface DshToolCallBlock {
+  readonly type: "tool-call";
+  readonly id: string;
+  readonly name: DshToolName;
+  readonly arguments: string;
+}
+export interface DshToolBatchInput {
+  readonly calls: readonly DshToolCallBlock[];
+  readonly signal: AbortSignal;
+  readonly maxParallelToolCalls?: number;
+  readonly agent?: DshAgent;
+}
+export interface DshToolCallResult {
+  readonly callId: string;
+  readonly result: DshToolResult;
+}
+export interface DshToolBatchResult {
+  readonly results: readonly DshToolCallResult[];
+  readonly additionalContexts?: readonly unknown[];
+  readonly concluded?: boolean;
 }
 export type DshToolResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -34,21 +78,16 @@ export interface DshContext {
     }): Promise<AgentHandle>;
   };
   tools: {
-    execute(options: {
-      callId: string;
-      name: "read" | "write" | "edit" | "glob" | "grep" | "pwsh";
-      arguments: Record<string, unknown>;
-      agent: DshAgent;
-      signal: AbortSignal;
-    }): Promise<DshToolResult>;
+    execute(input: DshToolBatchInput): Promise<DshToolBatchResult>;
   };
   jobs: {
     attachController(label: string): () => void;
-    list(caller?: DshAgent): JobSnapshot[];
-    get(id: string, caller?: DshAgent): JobSnapshot;
-    read(id: string, caller?: DshAgent): { text: string; snapshot: JobSnapshot };
-    wait(id: string, timeoutMs: number, caller?: DshAgent, signal?: AbortSignal): Promise<JobSnapshot>;
-    kill(id: string, caller?: DshAgent, reason?: string): "already-finished" | "requested";
+    list(caller?: string): JobSnapshot[];
+    get(id: string, caller?: string): JobSnapshot;
+    read(id: string, caller?: string): DshJobRead;
+    readAt?(id: string, from: number, caller?: string): { readonly chunks: readonly DshJobChunk[]; readonly next: number; readonly lossy: boolean };
+    wait(id: string, timeoutMs: number, caller?: string, signal?: AbortSignal): Promise<JobSnapshot>;
+    kill(id: string, caller?: string, reason?: string): "already-finished" | "requested";
   };
   effect(callback: () => () => void | Promise<void>): unknown;
 }
@@ -72,9 +111,57 @@ export interface GhostSettings {
   readonly idle_shutdown_minutes: number;
   readonly max_image_kb: number;
 }
+export type BuildStepName = "configure" | "build" | "test" | "clean";
+export interface BuildProfileConfig {
+  readonly trust: "host" | "sandbox";
+  readonly description?: string;
+  readonly workdir_rel: string;
+  readonly msvc_arch?: "x64" | "x86" | "arm64";
+  readonly env_script?: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly outputs: readonly string[];
+  readonly allow_target: boolean;
+  readonly steps: Readonly<Partial<Record<BuildStepName, readonly string[]>>>;
+}
+export interface BuildSettings {
+  readonly enabled: boolean;
+  readonly default_foreground_ms: number;
+  readonly max_concurrent: number;
+  readonly profiles: Readonly<Record<string, BuildProfileConfig>>;
+  readonly workspace_profiles: Readonly<Record<string, readonly string[]>>;
+}
+export interface McpServerConfig {
+  readonly enabled: boolean;
+  readonly transport: "stdio" | "streamable-http";
+  readonly description?: string;
+  readonly command?: string;
+  readonly args: readonly string[];
+  readonly env_from: readonly string[];
+  readonly url?: string;
+  readonly allow_remote_http: boolean;
+  readonly allow_read: readonly string[];
+  readonly allow_write: readonly string[];
+}
+export interface McpGatewaySettings {
+  readonly enabled: boolean;
+  readonly allow_actions: boolean;
+  readonly call_timeout_ms: number;
+  readonly idle_shutdown_minutes: number;
+  readonly max_image_kb: number;
+  readonly servers: Readonly<Record<string, McpServerConfig>>;
+}
+export interface TaskVerificationState {
+  readonly status: "unverified" | "verified" | "failed";
+  readonly updatedAt: number;
+  readonly profile?: string;
+  readonly step?: string;
+  readonly summary?: string;
+}
 export interface BridgeConfig {
   readonly skills?: SkillSettings;
   readonly ghost?: GhostSettings;
+  readonly build?: BuildSettings;
+  readonly mcp_gateway?: McpGatewaySettings;
   readonly projectRoot: string;
   readonly configPath: string;
   readonly server: Readonly<{ host: string; port: number; public_base_url: string }>;

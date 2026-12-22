@@ -1,8 +1,8 @@
 ﻿import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { AgentHandle, BridgeConfig, DshContext, SandboxMode } from "./types.js";
-import { assertFileAllowed, assertStoreRoot, isolationSettings, useWorktree, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
+import type { AgentHandle, BridgeConfig, DshContext, SandboxMode, TaskVerificationState } from "./types.js";
+import { assertFileAllowed, assertStoreRoot, buildSettings, isolationSettings, useWorktree, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, KeyedQueue, paginate } from "./common.js";
 import { assertBackupBinding, finishInPlaceTask, initBackupStore, reconcilePending, reviewInPlaceTask } from "./in_place_backup.js";
 import { deletePlannedNodes, prepareDelete, type DeleteResult } from "./safe_delete.js";
@@ -21,6 +21,7 @@ export interface TaskBase {
   lastActiveAt?: number;
   state: "active" | "kept" | "discarded";
   cleanupAction?: "keep" | "discard";
+  verification?: TaskVerificationState;
 }
 export interface WorktreeTask extends TaskBase {
   mode: "worktree";
@@ -120,13 +121,22 @@ export class WorktreeManager {
   private readonly commandAgents = new Map<string, CommandAgentEntry>();
   private readonly poolLock = new KeyedQueue();
   private indexReady = true;
+  private extraLiveJobsCheck: (workspace: string) => boolean = () => false;
   constructor(private readonly ctx: DshContext, private readonly indexPath: string, private readonly snapshots: SnapshotPort = new GitSnapshot()) {}
+  setExtraLiveJobsCheck(check: (workspace: string) => boolean): void {
+    this.extraLiveJobsCheck = check;
+  }
+  setVerification(task: ActiveTask, state: TaskVerificationState): void {
+    task.verification = state;
+    this.persist();
+  }
   list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, handlePromise: _promise, notice: _notice, lastPersistedAt: _persisted, ...record }) => ({ ...record })); }
   reusable(root: string): (ActiveTask & InPlaceTask) | undefined {
     return [...this.tasks.values()].find((task): task is ActiveTask & InPlaceTask => task.state === "active" && task.mode === "in-place" && normalizedPath(task.workspace) === normalizedPath(root));
   }
   hasLiveJobs(workspace: string): boolean {
-    return this.activeJobSources().filter(source => isWithin(workspace, source.workspace) || isWithin(source.workspace, workspace)).some(source => this.ctx.jobs.list(source.handle.agent).some(job => job.status === "running" || job.status === "stopping"));
+    if (this.extraLiveJobsCheck(workspace)) return true;
+    return this.activeJobSources().filter(source => isWithin(workspace, source.workspace) || isWithin(source.workspace, workspace)).some(source => this.ctx.jobs.list(source.handle.agent.id).some(job => job.status === "running" || job.status === "stopping"));
   }
   touch(task: ActiveTask, now = Date.now()): void {
     task.lastActiveAt = now;
@@ -152,7 +162,7 @@ export class WorktreeManager {
     return this.poolLock.run("command-pool", async () => {
       if (reserveBackgroundSlot && this.commandAgents.size >= 16) {
         for (const [key, entry] of this.commandAgents) {
-          const busy = this.ctx.jobs.list(entry.handle.agent).some(job => job.status === "running" || job.status === "stopping");
+          const busy = this.ctx.jobs.list(entry.handle.agent.id).some(job => job.status === "running" || job.status === "stopping");
           if (!busy) {
             this.commandAgents.delete(key);
             await entry.handle.dispose();
@@ -189,6 +199,12 @@ export class WorktreeManager {
       if (!value || typeof value !== "object") throw new BridgeError("TASK_INDEX_INVALID", "任务索引包含无效记录。");
       const record = { ...value, mode: "mode" in value ? value.mode : "worktree" } as TaskRecord;
       if (typeof record.id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(record.id) || !["active", "kept", "discarded"].includes(record.state) || !["worktree", "in-place"].includes(record.mode) || typeof record.workspace !== "string" || !path.isAbsolute(record.workspace) || typeof record.label !== "string" || !Number.isFinite(record.createdAt) || record.lastActiveAt !== undefined && !Number.isFinite(record.lastActiveAt) || record.cleanupAction !== undefined && !["keep", "discard"].includes(record.cleanupAction)) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效标识、模式、目录或状态。");
+      if (record.verification !== undefined) {
+        const v = record.verification as Partial<TaskVerificationState>;
+        if (!v || typeof v !== "object" || !["unverified", "verified", "failed"].includes(String(v.status)) || !Number.isFinite(v.updatedAt) || (v.profile !== undefined && typeof v.profile !== "string") || (v.step !== undefined && typeof v.step !== "string") || (v.summary !== undefined && typeof v.summary !== "string")) {
+          throw new BridgeError("TASK_INDEX_INVALID", "任务索引中的验证状态格式无效。");
+        }
+      }
       if (record.mode === "in-place") this.validateSnapshotRecord(record, config);
       if (record.mode === "worktree" && !/^[a-f0-9]{40,64}$/.test(record.initialCommit ?? "")) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效初始提交。");
       const managedPaths = record.mode === "worktree" ? [record.worktreeDir, record.worktreeRoot, record.mainGitCommonDir, record.realWorktreeGitDir] : [record.storeRoot, record.backupDir];
@@ -318,7 +334,10 @@ export class WorktreeManager {
   async reviewTask(config: BridgeConfig, taskId: string, filePath?: string, page = 1): Promise<string> {
     const task = this.get(taskId, config);
     this.touch(task);
-    if (task.mode === "in-place") return reviewInPlaceTask(task, config, filePath, page, async excluded => task.snap ? this.snapshots.externalChanges(task, config, excluded, filePath) : "");
+    if (task.mode === "in-place") {
+      const reviewed = await reviewInPlaceTask(task, config, filePath, page, async excluded => task.snap ? this.snapshots.externalChanges(task, config, excluded, filePath) : "");
+      return task.verification ? `验证状态：${task.verification.status}${task.verification.profile ? `（${task.verification.profile}:${task.verification.step ?? "build"}）` : ""}\n${reviewed}` : reviewed;
+    }
     const changes = await this.safeChanges(task, config);
     // Git porcelain 恒输出正斜杠路径；Windows 下需将 path.relative 的反斜杠归一化后再比对。
     const relative = filePath ? path.relative(task.worktreeDir, assertFileAllowed(task.worktreeDir, filePath, config)).replace(/\\/g, "/") : undefined;
@@ -332,7 +351,7 @@ export class WorktreeManager {
       const logical = path.resolve(task.worktreeDir, entry.file), symbolic = fs.lstatSync(logical).isSymbolicLink();
       untracked += newFileHunk(entry.file, symbolic ? logical : physical, symbolic);
     }
-    const summary = `任务 ${task.id}；变更 ${selected.length} 个路径，其中新增 ${selected.filter(item => item.status === "??").length} 个、删除 ${selected.filter(item => item.status.includes("D")).length} 个（删除正文仅展示状态与统计）。\n${selected.map(item => `${item.status} ${item.file}`).join("\n")}\n${stat}`;
+    const summary = `任务 ${task.id}；变更 ${selected.length} 个路径，其中新增 ${selected.filter(item => item.status === "??").length} 个、删除 ${selected.filter(item => item.status.includes("D")).length} 个（删除正文仅展示状态与统计）。${task.verification ? `\n验证状态：${task.verification.status}${task.verification.profile ? `（${task.verification.profile}:${task.verification.step ?? "build"}）` : ""}` : ""}\n${selected.map(item => `${item.status} ${item.file}`).join("\n")}\n${stat}`;
     return paginate(summary + tracked + untracked, page, `继续调用 dsh_review(task_id="${taskId}", page=${page + 1})`);
   }
   private async disposeHandle(task: ActiveTask): Promise<void> {
@@ -356,13 +375,27 @@ export class WorktreeManager {
   async finishTask(config: BridgeConfig, taskId: string, action: "keep" | "discard", commitMessage?: string): Promise<string> {
     const task = this.get(taskId, config);
     if (task.cleanupAction && task.cleanupAction !== action) throw new BridgeError("TASK_FINISHING", "收尾已开始，请重试原来的 action，避免误删已验收的快照。");
-    if (task.mode === "in-place") return finishInPlaceTask(task, config, action, () => this.persist(), () => this.disposeHandle(task), commitMessage, () => this.releaseSnapshot(task));
+    if (task.mode === "in-place") {
+      const verificationNote = task.verification ? `\n验证状态：${task.verification.status}${task.verification.profile ? `（${task.verification.profile}:${task.verification.step ?? "build"}）` : ""}` : "";
+      const out = await finishInPlaceTask(task, config, action, () => this.persist(), () => this.disposeHandle(task), commitMessage, () => this.releaseSnapshot(task));
+      return action === "keep" ? out + verificationNote : out;
+    }
     let committed = action === "keep" && Boolean(task.snapshotCommit);
     if (action === "keep" && !task.cleanupAction) {
       const currentCommit = (await runSafeHostGit(task, ["rev-parse", "HEAD"])).trim();
       if (currentCommit !== task.initialCommit) { task.snapshotCommit = currentCommit; committed = true; }
       await this.safeChanges(task, config);
       await runSafeHostGit(task, ["add", "-A", "--", "."]);
+      // Worktree keep 自动排除未在初始提交跟踪的构建产物目录（如 build/），避免污染快照分支。
+      const buildOutputs = [...new Set(Object.values(buildSettings(config).profiles).flatMap(profile => profile.outputs))];
+      for (const outDir of buildOutputs) {
+        const cleanOut = outDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        if (!cleanOut || cleanOut === "." || cleanOut.split("/").includes("..")) continue;
+        const trackedBefore = await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "ls-tree", "--name-only", task.initialCommit, "--", cleanOut], task.worktreeDir);
+        if (trackedBefore.exitCode === 0 && trackedBefore.stdout.trim() === "") {
+          await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "--work-tree", task.worktreeDir, "reset", "-q", "HEAD", "--", cleanOut], task.worktreeDir);
+        }
+      }
       const staged = await runSafeHostGit(task, ["diff", "--cached", "--name-only", "-z"]);
       if (staged) {
         for (const file of staged.split("\0").filter(Boolean)) assertFileAllowed(task.worktreeDir, file, config);

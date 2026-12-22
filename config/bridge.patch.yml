@@ -1,4 +1,6 @@
-﻿- id: llm-deepseek
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
   disabled: true
 - id: llm-pi-ai
   disabled: true
@@ -7,6 +9,8 @@
 - id: web
   disabled: true
 - id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
   disabled: true
 - id: web-fetch-http
   disabled: true
@@ -25,6 +29,12 @@
 - id: session-projection-cache
   disabled: true
 - id: session-checkpoint-policy
+  disabled: true
+- id: fs-observation-policy
+  disabled: false
+- id: tool-registry-native
+  disabled: false
+- id: tool-registry-ptc
   disabled: true
 - id: tool-fs
   config:

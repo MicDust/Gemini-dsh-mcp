@@ -2,10 +2,10 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshToolResult, SandboxMode, ToolContentBlock, ToolReply } from "./types.js";
-import { assertFileAllowed, ghostSettings, isolationSettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
+import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshJobRead, DshToolName, DshToolResult, SandboxMode, ToolContentBlock, ToolReply } from "./types.js";
+import { assertFileAllowed, buildSettings, ghostSettings, isolationSettings, mcpGatewaySettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
 import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
-import { executeWorktreeDelete, gitExec, probeGit, WorktreeManager } from "./worktree_manager.js";
+import { executeWorktreeDelete, gitExec, parseStatusZ, probeGit, runSafeHostGit, WorktreeManager } from "./worktree_manager.js";
 import { assertSafeInPlaceTarget, executeInPlaceDelete, inspectInPlaceRecovery, prepareInPlaceWrite } from "./in_place_backup.js";
 import { HistoryReader } from "./history_reader.js";
 import { AuditLogger } from "./audit_logger.js";
@@ -16,15 +16,31 @@ import { assertRepoMatchesTask } from "./git_snapshot.js";
 import { planReap } from "./task_reaper.js";
 import { GhostClient } from "./ghost_client.js";
 import { GHOST_ACT_TOOLS, GHOST_SEE_ENUM, parseGhostArguments, resolveGhostCall } from "./ghost_policy.js";
+import { BuildRunner, detectModifiedBuildFiles } from "./build_runner.js";
+import { preflightPatch } from "./patch_applier.js";
+import { runExploreScript } from "./explore_runner.js";
+import { buildCompactSkillsCatalog, buildProjectBrief, findWorkspaceBuildProfiles, resolveFocusWorkspace } from "./project_brief.js";
+import { McpGateway } from "./mcp_gateway.js";
 
 const LOCK_WAIT_MS = 8_000;
 const BATCH_TIME_BUDGET_MS = 25_000;
 type ExecuteResult = string | { content: ToolContentBlock[]; auditExtra?: Record<string, string | number | boolean> };
-const workspace = z.string().min(1).max(4096), taskId = z.string().uuid();
+const workspace = z.string().min(1).max(4096), taskId = z.string().uuid(), profileName = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(64);
 const inspectOp = z.object({ kind: z.enum(["glob", "grep", "read"]), pattern: z.string().max(4096).optional(), file_path: z.string().max(4096).optional(), include: z.string().max(1024).optional(), offset: z.number().int().positive().optional(), limit: z.number().int().positive().max(10000).optional() }).strict();
 const editOp = z.object({ kind: z.enum(["edit", "write", "delete"]), file_path: z.string().min(1).max(4096), old_string: z.string().optional(), new_string: z.string().optional(), content: z.string().optional(), replace_all: z.boolean().optional(), recursive: z.boolean().optional() }).strict();
+export const BRIDGE_MCP_INSTRUCTIONS = [
+  "本服务（gemini-dsh-bridge）驱动本机 dsh 0.3.x 零额度工具链，请遵循以下高效工作流：",
+  "1. 初次进入对话先调用只读 workspace_list，获取白名单、default_workspace、项目规范（AGENTS.md/CLAUDE.md）、可用技能清单（skills_catalog）、.codegraph 索引、构建配方与外部 MCP 服务。",
+  "2. 命中专业流程时先调用 dsh_skill(action=\"load\") 加载完整技能说明。",
+  "3. 摸清代码优先使用 dsh_codegraph（有索引时）与 dsh_explore（单次静默请求内运行多跳只读 glob/grep/read/codegraph），减少往返次数。",
+  "4. 修改代码优先使用 dsh_edit 的 patch 参数（Codex 风格多文件 4 级模糊匹配、零写入预检）；若已启用构建，可同时传 verify_profile 在同一回合完成修改与编译/测试诊断。",
+  "5. 独立编译与测试优先调用 dsh_build（固定白名单配方，自动提炼 MSVC/CMake/GCC/TS 错误与输出尾部），长任务转后台后用只读 dsh_job 静默轮询；仅在配方未覆盖时再考虑 dsh_pwsh。"
+].join("\n");
 export const toolShapes = {
-  workspace_list: {},
+  workspace_list: {
+    workspace: workspace.optional(),
+    include_brief: z.boolean().default(true)
+  },
   dsh_skill: {
     action: z.enum(["list", "load", "read_file"]),
     name: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(128).optional(),
@@ -39,13 +55,56 @@ export const toolShapes = {
     max_files: z.number().int().min(1).max(24).default(12)
   },
   dsh_inspect: { workspace: workspace.optional(), task_id: taskId.optional(), ops: z.array(inspectOp).min(1).max(16) },
-  dsh_edit: { workspace: workspace.optional(), task_id: taskId.optional(), label: z.string().max(120).optional(), ops: z.array(editOp).min(1).max(16) },
+  dsh_explore: {
+    workspace: workspace.optional(),
+    task_id: taskId.optional(),
+    script: z.string().min(1).max(32768),
+    max_calls: z.number().int().min(1).max(24).default(16)
+  },
+  dsh_edit: {
+    workspace: workspace.optional(),
+    task_id: taskId.optional(),
+    label: z.string().max(120).optional(),
+    ops: z.array(editOp).min(1).max(16).optional(),
+    patch: z.string().min(1).max(262144).optional(),
+    verify_profile: profileName.optional(),
+    verify_step: z.enum(["configure", "build", "test"]).optional()
+  },
+  dsh_build: {
+    workspace: workspace.optional(),
+    task_id: taskId.optional(),
+    profile: profileName,
+    step: z.enum(["configure", "build", "test", "clean"]).default("build"),
+    target: z.string().min(1).max(128).optional(),
+    foreground_ms: z.number().int().min(0).max(35000).optional()
+  },
   dsh_review: { task_id: taskId, file_path: z.string().max(4096).optional(), page: z.number().int().positive().default(1) },
   dsh_finish: { task_id: taskId, action: z.enum(["keep", "discard"]), commit_message: z.string().min(1).max(4096).optional() },
   dsh_history: { action: z.enum(["list", "read"]), session_id: z.string().max(512).optional(), workspace_filter: workspace.optional(), limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().nonnegative().default(0) },
   dsh_pwsh: { workspace: workspace.optional(), task_id: taskId.optional(), command: z.string().min(1).max(65536), description: z.string().min(1).max(512), workdir_rel: z.string().max(4096).optional(), timeout_ms: z.number().int().min(1).max(30000).default(30000), run_in_background: z.boolean().default(false) },
-  dsh_job: { action: z.enum(["list", "output"]), job_id: z.string().max(256).optional(), wait_ms: z.number().int().min(0).max(30000).default(5000) },
+  dsh_job: {
+    action: z.enum(["list", "output"]),
+    job_id: z.string().max(256).optional(),
+    wait_ms: z.number().int().min(0).max(30000).default(5000),
+    tail_lines: z.number().int().min(10).max(500).optional(),
+    diagnose: z.boolean().default(true)
+  },
   dsh_job_kill: { job_id: z.string().min(1).max(256) },
+  dsh_mcp: {
+    action: z.enum(["manifest", "describe", "call"]),
+    server: profileName.optional(),
+    tool: z.string().min(1).max(128).optional(),
+    arguments_json: z.string().max(65536).optional(),
+    include_images: z.boolean().default(true)
+  },
+  dsh_mcp_act: {
+    action: z.enum(["call", "stop"]),
+    server: profileName.optional(),
+    tool: z.string().min(1).max(128).optional(),
+    arguments_json: z.string().max(65536).optional(),
+    description: z.string().min(1).max(256),
+    include_images: z.boolean().default(true)
+  },
   dsh_ghost_see: {
     tool: z.enum(GHOST_SEE_ENUM),
     arguments_json: z.string().max(16384).optional(),
@@ -59,41 +118,50 @@ export const toolShapes = {
   }
 } satisfies Record<string, z.ZodRawShape>;
 export type ToolName = keyof typeof toolShapes;
-const PWSH_TOOLS: ReadonlySet<ToolName> = new Set(["dsh_pwsh", "dsh_job", "dsh_job_kill"]);
+const PWSH_TOOLS: ReadonlySet<ToolName> = new Set(["dsh_pwsh"]);
+const JOB_TOOLS: ReadonlySet<ToolName> = new Set(["dsh_job", "dsh_job_kill"]);
 const READ_ONLY_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: false
 });
-// Gemini 自定义 MCP 连接器依赖 readOnlyHint 决定是否允许静默免弹窗执行；拆分 dsh_job 与 dsh_job_kill 避免后台轮询反复触发写操作确认。
+// Gemini 自定义 MCP 连接器依赖 readOnlyHint 决定是否允许静默免弹窗执行；读写通道严格隔离，避免轮询或查询反复触发确认弹窗。
 export const toolAnnotations: Record<ToolName, BridgeToolAnnotations> = {
   workspace_list: READ_ONLY_ANNOTATIONS,
   dsh_skill: READ_ONLY_ANNOTATIONS,
   dsh_codegraph: READ_ONLY_ANNOTATIONS,
   dsh_inspect: READ_ONLY_ANNOTATIONS,
+  dsh_explore: READ_ONLY_ANNOTATIONS,
   dsh_edit: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
+  dsh_build: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
   dsh_review: READ_ONLY_ANNOTATIONS,
   dsh_finish: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
   dsh_history: READ_ONLY_ANNOTATIONS,
   dsh_pwsh: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
   dsh_job: READ_ONLY_ANNOTATIONS,
   dsh_job_kill: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }),
+  dsh_mcp: READ_ONLY_ANNOTATIONS,
+  dsh_mcp_act: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
   dsh_ghost_see: READ_ONLY_ANNOTATIONS,
   dsh_ghost_act: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false })
 };
 export const descriptions: Record<ToolName, string> = {
   dsh_skill: "只读列出、搜索或按需加载本机 ~/.agents/skills（及指定工作区 .agents/skills）中的技能说明与附属参考文件；不修改技能库，也不直接执行脚本。",
   dsh_codegraph: "只读查询已建立 .codegraph 索引的白名单项目，一次性返回相关符号源码与调用关系链，适合在 dsh_inspect 或改代码前快速摸清代码结构。省略 workspace 时使用 default_workspace；若当前对话已选定其他项目，请显式传入该项目 workspace。",
-  workspace_list: "列出工作区权限、default_workspace 默认工作区与对话选区规则、Git 状态、编辑模式、命令沙盒与安全边界、未收尾任务（含分支/快照/备份路径与恢复状态）、遗留未索引目录及自动回收设置；配置错误时提示写入暂停。",
-  dsh_inspect: "批量读取、搜索或列出文件，最多十六步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。省略 workspace 时优先按 task_id 定位，否则使用 default_workspace；若当前对话已选定其他项目，请显式传入 workspace。",
-  dsh_edit: "支持 edit、write、delete；删除非空目录须 recursive: true。默认原地直改立即生效，同工作区省略 task_id 自动复用；省略 workspace 时优先按 task_id 定位，否则使用 default_workspace（当前对话已选定其他项目时请显式传入 workspace）。逐文件备份是撤销依据，Git 另存私有快照用于审阅和人工恢复。无需调用 dsh_finish，默认闲置 48 小时或备份超容量自动保留改动并清理备份，之后不能再撤销；具体期限看 workspace_list。可配置 Worktree 隔离，须显式收尾；嵌套只读目录及其他仓库禁止修改。",
-  dsh_review: "分页审阅任务差异、文件与目录删除及外部改动；Git 原地任务还列出相对私有快照的其他变化（仅路径，不返回正文）并给出人工恢复指引；敏感内容隐藏，切回只读仍可审阅。",
-  dsh_finish: "原地模式可选：keep 保留改动并清理备份与私有快照，不创建提交；discard 只用逐文件备份，经全量冲突预检恢复原文件及原有空目录。自动回收等同 keep，之后不能撤销。Worktree 仍须收尾，keep 生成快照分支但不合并；只读档任务仍可收尾。",
+  workspace_list: "列出工作区权限、default_workspace 默认工作区与选区规则、Git 状态、编辑模式、命令沙盒边界、构建配方、外部 MCP 网关清单、未收尾任务（含验证状态/分支/快照/备份路径与恢复状态）及项目简报（AGENTS.md/CLAUDE.md 摘要、特征文件与合并后的可用技能清单）。",
+  dsh_inspect: "批量并发读取、搜索或列出文件，最多十六步；带 task_id 时读取 Worktree 或原地任务目录并登记已读版本，切回只读后仍可使用。省略 workspace 时优先按 task_id 定位，否则使用 default_workspace。",
+  dsh_explore: "在受限只读 JavaScript 沙盒内运行多跳探索脚本（仅暴露 glob/grep/read/codegraph/skill/log，无 Node I/O 与网络），可在单次静默请求内完成搜索→过滤→读多处代码。带 task_id 时 read 自动登记已读版本。",
+  dsh_edit: "支持 ops（edit/write/delete，非空目录删除须 recursive: true）或 Codex 风格多文件模糊 patch（二选一；patch 全量零写入预检、4 级模糊匹配并保留 BOM/CRLF）。默认原地直改立即生效，同工作区省略 task_id 自动复用；逐文件备份是撤销依据，Git 另存私有快照。可选传 verify_profile/verify_step 在修改成功后立即执行受控构建并返回错误诊断与验证状态。",
+  dsh_build: "按 config.yaml 预置的固定 argv 构建配方（无 Shell）执行 configure/build/test/clean。默认原地增量构建，复用已有 build/ 与缓存；若目标工作区处于活跃 Worktree 任务则构建隔离副本。自动剔除桥接密钥、提炼 MSVC/CMake/GCC/TS 错误并保留输出尾部；超过前台时限转后台返回 job_id。",
+  dsh_review: "分页审阅任务差异、验证状态、文件与目录删除及外部改动；Git 原地任务还列出相对私有快照的其他变化（仅路径）并给出人工恢复指引；敏感内容隐藏，切回只读仍可审阅。",
+  dsh_finish: "原地模式可选：keep 保留改动并清理备份与私有快照，不创建提交；discard 只用逐文件备份，经全量冲突预检恢复原文件及原有空目录。Worktree 仍须收尾，keep 生成快照分支并自动排除未跟踪的构建输出目录。",
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
-  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（可传 task_id 或 workspace；两者均省略时使用 default_workspace，当前对话已选定其他项目时请显式传入）。Git 原地任务（含子目录）及免任务已提交 Git 目录一律用 read-only 沙盒保护 .git；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。注意：Windows 沙盒仅限制写入，不限制读取当前账户其他文件与联网，且命令自行产生的非 dsh_edit 改动不由备份回滚。前台最多等 timeout_ms（≤30 秒），未结束转后台返回 job_id，用 dsh_job 查看输出或用 dsh_job_kill 停止。",
-  dsh_job: "只读查看仍在白名单内的本桥接任务或无任务命令后台进程列表与增量输出；不终止进程。",
-  dsh_job_kill: "停止本桥接所属的后台命令进程；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。",
+  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（可传 task_id 或 workspace；两者均省略时使用 default_workspace）。Git 原地任务及免任务已提交 Git 目录一律用 read-only 沙盒；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。常规编译请优先使用 dsh_build。",
+  dsh_job: "只读查看仍在白名单内的本桥接后台命令或构建任务（build-*）列表、增量输出与已结束构建的错误提炼摘要；不终止进程。",
+  dsh_job_kill: "停止本桥接所属的后台命令或构建任务（build-*）进程树；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。",
+  dsh_mcp: "零重绑外部本地 MCP 网关只读通道：manifest 查看已配置服务清单，describe 查看工具参数 schema，call 仅放行 allow_read 内且未发生只读契约漂移的工具。",
+  dsh_mcp_act: "零重绑外部本地 MCP 网关写通道（需人工确认）：call 仅放行 allow_write 白名单工具；stop 可回收指定或全部外部 MCP 连接与进程树。",
   dsh_ghost_see: "只读查看本机窗口、界面元素和截图。先用 dsh_ghost_see(tool=\"ghost_schema\") 查看参数名，再通过 arguments_json 传入 JSON 对象。ghost_window 在此入口只列出窗口。若无需把截图传回 Gemini，可设 include_images=false。",
   dsh_ghost_act: "经人工确认后操作本机桌面。先用 dsh_ghost_see(tool=\"ghost_schema\") 查看参数名。ghost_window 可聚焦、锚定或修改已打开的窗口，不能启动程序。ghost_stop 可立即中断本桥接的 Ghost 操作，scope 固定为 process。"
 };
@@ -188,12 +256,14 @@ export class ToolBridge {
   private lastReapAt = 0;
   private readonly shutdownController = new AbortController();
   private readonly ghost: GhostClient;
+  readonly builds: BuildRunner;
+  readonly mcpGateway: McpGateway;
   constructor(
     private readonly ctx: DshContext,
     readonly manager: WorktreeManager,
     private readonly getConfig: ConfigProvider,
     private readonly configError: () => string | undefined = () => undefined,
-    options?: { ghost?: GhostClient }
+    options?: { ghost?: GhostClient; builds?: BuildRunner; mcpGateway?: McpGateway }
   ) {
     this.audit = new AuditLogger(path.join(getConfig().projectRoot, "logs", "audit.jsonl"));
     this.ghost = options?.ghost ?? new GhostClient(getConfig, { onEvent: (event, { code, elapsedMs, reason, serverVersion }) => {
@@ -202,15 +272,26 @@ export class ToolBridge {
         ...(serverVersion === undefined ? {} : { server_version: redact(capOutput(serverVersion)) })
       });
     } });
+    this.builds = options?.builds ?? new BuildRunner(getConfig().projectRoot);
+    this.mcpGateway = options?.mcpGateway ?? new McpGateway(getConfig);
+    this.manager.setExtraLiveJobsCheck(ws => this.builds.hasLiveJobs(ws));
   }
   toolNames(config = this.getConfig()): ToolName[] {
     const pwsh = pwshAccess(config);
     const pwshAny = pwsh.read_write || pwsh.read_only;
+    const buildEnabled = buildSettings(config).enabled;
+    const jobsAny = pwshAny || buildEnabled;
     const ghost = ghostSettings(config);
+    const mcp = mcpGatewaySettings(config);
     return (Object.keys(toolShapes) as ToolName[]).filter(name =>
-      (pwshAny || !PWSH_TOOLS.has(name)) && (name !== "dsh_skill" || skillSettings(config).enabled)
+      (pwshAny || !PWSH_TOOLS.has(name))
+      && (jobsAny || !JOB_TOOLS.has(name))
+      && (name !== "dsh_build" || buildEnabled)
+      && (name !== "dsh_skill" || skillSettings(config).enabled)
       && (name !== "dsh_ghost_see" || ghost.enabled)
-      && (name !== "dsh_ghost_act" || (ghost.enabled && ghost.allow_actions)));
+      && (name !== "dsh_ghost_act" || (ghost.enabled && ghost.allow_actions))
+      && (name !== "dsh_mcp" || mcp.enabled)
+      && (name !== "dsh_mcp_act" || (mcp.enabled && mcp.allow_actions)));
   }
   private signal(timeoutMs: number): AbortSignal { return AbortSignal.any([this.shutdownController.signal, AbortSignal.timeout(timeoutMs)]); }
   private unwrap(result: DshToolResult): DshToolResult & { isError: false } {
@@ -219,17 +300,62 @@ export class ToolBridge {
     }
     return result;
   }
+  private async executeDshTool(
+    name: DshToolName,
+    args: Record<string, unknown>,
+    agent: DshAgent,
+    signal: AbortSignal
+  ): Promise<DshToolResult> {
+    const callId = `call-${randomUUID()}`;
+    const batch = await this.ctx.tools.execute({
+      calls: [{ type: "tool-call", id: callId, name, arguments: JSON.stringify(args) }],
+      agent,
+      signal
+    });
+    const entry = batch.results.find(item => item.callId === callId) ?? batch.results[0];
+    if (!entry) throw new BridgeError("DSH_TOOL_FAILED", "底层批量工具未返回执行结果。");
+    return entry.result;
+  }
+  private async executeDshBatch(
+    items: ReadonlyArray<{ name: DshToolName; args: Record<string, unknown> }>,
+    agent: DshAgent,
+    signal: AbortSignal,
+    maxParallelToolCalls = 6
+  ): Promise<DshToolResult[]> {
+    const calls = items.map(item => ({
+      type: "tool-call" as const,
+      id: `call-${randomUUID()}`,
+      name: item.name,
+      arguments: JSON.stringify(item.args)
+    }));
+    const batch = await this.ctx.tools.execute({ calls, agent, signal, maxParallelToolCalls });
+    const byId = new Map(batch.results.map(item => [item.callId, item.result]));
+    return calls.map(call => byId.get(call.id) ?? {
+      isError: true,
+      error: { message: "底层批量工具缺少对应结果", info: { code: "DSH_TOOL_FAILED" } },
+      content: []
+    });
+  }
+  private formatJobRead(read: DshJobRead): string {
+    const body = read.chunks
+      .filter(chunk => chunk.channel !== "log")
+      .map(chunk => chunk.text)
+      .join("");
+    const prefix = read.lossy ? "[早期输出已超出内存环形缓冲上限]\n" : "";
+    const text = stripSpill(prefix + body).trim();
+    return text || "(无输出)";
+  }
   // 原地任务锁自己的工作区；互不重叠的子目录可并行。读取不加锁，Worktree 收尾兼锁原工作区。
   private lockKeys(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>, preResolvedRoot?: string | null): string[] {
-    if (tool === "dsh_inspect") return [];
+    if (tool === "dsh_inspect" || tool === "dsh_explore") return [];
     const rootKey = (target: string): string => `ws:${normalizedPath(target)}`;
-    if (typeof args.task_id === "string" && ["dsh_edit", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
+    if (typeof args.task_id === "string" && ["dsh_edit", "dsh_build", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
       const task = this.manager.peek(args.task_id);
       if (!task) return [`task:${args.task_id}`];
       if (task.mode === "in-place") return [rootKey(task.workspace)];
       return tool === "dsh_finish" ? [rootKey(task.workspace), `task:${args.task_id}`] : [`task:${args.task_id}`];
     }
-    if (tool === "dsh_edit" || tool === "dsh_pwsh") {
+    if (tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_pwsh") {
       try {
         if (preResolvedRoot === null) return [];
         const root = preResolvedRoot ?? resolveWorkspace(config, typeof args.workspace === "string" ? args.workspace : undefined).root;
@@ -242,7 +368,7 @@ export class ToolBridge {
   }
   private reserveLocks(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): { keys: string[]; lockedDefaultRoot?: string | null; release(): void } {
     let lockedDefaultRoot: string | null | undefined;
-    if ((tool === "dsh_edit" || tool === "dsh_pwsh") && typeof args.task_id !== "string" && args.workspace === undefined) {
+    if ((tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_pwsh") && typeof args.task_id !== "string" && args.workspace === undefined) {
       try { lockedDefaultRoot = resolveWorkspace(config, undefined).root; }
       catch { lockedDefaultRoot = null; }
     }
@@ -257,14 +383,14 @@ export class ToolBridge {
     return { keys: [...keys].sort((a, b) => Number(a.startsWith("task:")) - Number(b.startsWith("task:")) || a.localeCompare(b)), lockedDefaultRoot, release: () => { this.workspaceReservations.delete(token); } };
   }
   private async runPwshJob(agent: DshAgent, workdir: string, args: { command: string; description: string; timeout_ms: number; run_in_background: boolean }): Promise<{ text: string; detached: boolean }> {
-    const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "pwsh", arguments: { command: args.command, description: args.description, workdir, run_in_background: true }, agent, signal: this.signal(30000) }));
+    const result = this.unwrap(await this.executeDshTool("pwsh", { command: args.command, description: args.description, workdir, run_in_background: true }, agent, this.signal(30000)));
     const jobId = result.value && typeof result.value === "object" ? (result.value as Record<string, unknown>).jobId : undefined;
     if (typeof jobId !== "string" || !jobId) throw new BridgeError("JOB_START_FAILED", "后台命令未返回任务编号。");
     const waitMs = args.run_in_background ? 0 : args.timeout_ms;
     const snapshot = waitMs > 0
-      ? await this.ctx.jobs.wait(jobId, waitMs, agent, this.signal(waitMs + 1000))
-      : this.ctx.jobs.get(jobId, agent);
-    const body = stripSpill(this.ctx.jobs.read(jobId, agent).text) || "(无输出)";
+      ? await this.ctx.jobs.wait(jobId, waitMs, agent.id, this.signal(waitMs + 1000))
+      : this.ctx.jobs.get(jobId, agent.id);
+    const body = this.formatJobRead(this.ctx.jobs.read(jobId, agent.id));
     if (snapshot.status === "running" || snapshot.status === "stopping") {
       const seconds = waitMs % 1000 === 0 ? String(waitMs / 1000) : (waitMs / 1000).toFixed(1);
       const reason = args.run_in_background ? "已在后台启动。" : `命令运行超过 ${seconds} 秒，已自动转入后台继续运行（不会被自动终止）。`;
@@ -272,8 +398,11 @@ export class ToolBridge {
     }
     let marker = "";
     if (snapshot.status === "completed") {
-      const match = /^exit code:\s*(-?\d+)/i.exec(snapshot.detail || "");
-      if (match && Number(match[1]) !== 0) marker = `[退出码：${match[1]}]`;
+      const code = snapshot.exitCode ?? (() => {
+        const match = /^exit code:\s*(-?\d+)/i.exec(snapshot.detail || "");
+        return match ? Number(match[1]) : 0;
+      })();
+      if (code !== 0) marker = `[退出码：${code}]`;
     } else if (snapshot.status === "killed") marker = `[已被终止：${snapshot.detail || "已终止"}]`;
     else if (snapshot.status === "failed") marker = `[执行失败：${snapshot.detail || "执行失败"}]`;
     return { detached: false, text: marker ? `${body}\n${marker}` : body };
@@ -333,7 +462,24 @@ export class ToolBridge {
     options: { lockedDefaultRoot?: string | null; noteAudit: (extra: Record<string, string | number | boolean>) => void }
   ): Promise<ExecuteResult> {
     const { lockedDefaultRoot, noteAudit } = options;
-    if (name === "dsh_edit" || name === "dsh_pwsh") this.assertFreshForWrite();
+    if (name === "dsh_edit" || name === "dsh_pwsh" || name === "dsh_build") this.assertFreshForWrite();
+    if (name === "dsh_mcp" || name === "dsh_mcp_act") {
+      const settings = mcpGatewaySettings(config);
+      if (name === "dsh_mcp") {
+        const args = z.object(toolShapes.dsh_mcp).strict().parse(raw);
+        if (args.action === "manifest") return this.mcpGateway.manifest(config, args.server);
+        if (!args.server) throw new BridgeError("ARGUMENT_REQUIRED", "describe/call 必须提供 server 名称。");
+        if (args.action === "describe") return this.mcpGateway.describe(config, args.server, args.tool);
+        if (!args.tool) throw new BridgeError("ARGUMENT_REQUIRED", "call 必须提供 tool 名称。");
+        return this.mcpGateway.callTool(config, "read", args.server, args.tool, args.arguments_json, args.include_images);
+      }
+      const args = z.object(toolShapes.dsh_mcp_act).strict().parse(raw);
+      if (args.action === "stop") return this.mcpGateway.stop(args.server);
+      this.assertFreshForWrite();
+      if (!settings.enabled) throw new BridgeError("MCP_GATEWAY_DISABLED", "外部 MCP 网关未启用。");
+      if (!args.server || !args.tool) throw new BridgeError("ARGUMENT_REQUIRED", "dsh_mcp_act call 必须提供 server 与 tool。");
+      return this.mcpGateway.callTool(config, "write", args.server, args.tool, args.arguments_json, args.include_images);
+    }
     if (name === "dsh_ghost_see" || name === "dsh_ghost_act") {
       const tool = String(raw.tool), stopping = name === "dsh_ghost_act" && tool === "ghost_stop";
       const action = name === "dsh_ghost_act" && !stopping;
@@ -347,7 +493,10 @@ export class ToolBridge {
       return this.ghost.call(call, raw.include_images === true, checkWrite);
     }
     const pwsh = pwshAccess(config);
+    const buildCfg = buildSettings(config);
+    const mcpCfg = mcpGatewaySettings(config);
     if (PWSH_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only)) throw new BridgeError("PWSH_DISABLED", "远程命令执行已关闭；如需启用请在 config.yaml 对应档位将 enable_pwsh 设为 true。");
+    if (JOB_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only || buildCfg.enabled)) throw new BridgeError("PWSH_DISABLED", "远程命令与受控构建均已关闭，当前无后台任务服务可用。");
     if (name === "dsh_skill") {
       const args = z.object(toolShapes.dsh_skill).strict().parse(raw);
       if (args.action === "list") return listSkills(config, { workspace: args.workspace, query: args.query, page: args.page });
@@ -359,6 +508,7 @@ export class ToolBridge {
       return readSkillFile(config, { name: args.name, file_path: args.file_path, workspace: args.workspace, page: args.page });
     }
     if (name === "workspace_list") {
+      const args = z.object(toolShapes.workspace_list).strict().parse(raw);
       const pwshBoundary = (sandbox: string): string | undefined => sandbox === "read-only"
         ? "只读沙盒仅限制写入，但命令仍以当前 Windows 账户读取工作区外文件并联网；请勿将只读档命令等同于隔离读取。"
         : sandbox === "workspace-write"
@@ -396,15 +546,44 @@ export class ToolBridge {
       const settings = isolationSettings(config), now = Date.now();
       const untracked = this.manager.listUntrackedManagedDirs(config);
       const enabledTiers = [...(pwsh.read_write ? ["read_write"] : []), ...(pwsh.read_only ? ["read_only"] : [])];
+      const focusWs = args.include_brief ? resolveFocusWorkspace(config, args.workspace) : undefined;
+      const projectBrief = args.include_brief && focusWs ? buildProjectBrief(config, focusWs) : undefined;
+      const skillsCatalog = args.include_brief ? buildCompactSkillsCatalog(config, focusWs) : undefined;
+      const buildProfilesSummary = Object.entries(buildCfg.profiles).map(([name, profile]) => ({
+        name,
+        trust: profile.trust,
+        ...(profile.description ? { description: profile.description } : {}),
+        steps: Object.keys(profile.steps),
+        allow_target: profile.allow_target
+      }));
       return JSON.stringify({
         default_workspace: config.default_workspace ?? null,
         workspace_selection_note: config.default_workspace
-          ? "未指定项目时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 省略 workspace 将默认使用 default_workspace；若用户在当前对话已选定某个工作区，本对话后续调用请显式传入该 workspace（或活跃 task_id），不要省略。"
+          ? "未指定项目时，dsh_inspect / dsh_explore / dsh_edit / dsh_build / dsh_pwsh / dsh_codegraph 省略 workspace 将默认使用 default_workspace；若用户在当前对话已选定某个工作区，本对话后续调用请显式传入该 workspace（或活跃 task_id），不要省略。"
           : "当前未配置 default_workspace；每次操作请显式传入 workspace（或在已有活跃任务时传入 task_id）。",
+        capabilities: {
+          dsh_explore: true,
+          build_enabled: buildCfg.enabled,
+          build_profiles: buildProfilesSummary,
+          mcp_gateway_enabled: mcpCfg.enabled,
+          mcp_allow_actions: mcpCfg.allow_actions,
+          mcp_servers: Object.entries(mcpCfg.servers).filter(([, s]) => s.enabled).map(([name, s]) => ({
+            server: name,
+            transport: s.transport,
+            ...(s.description ? { description: s.description } : {}),
+            allow_read: s.allow_read,
+            allow_write: s.allow_write
+          }))
+        },
+        ...(projectBrief ? { project_brief: projectBrief } : {}),
+        ...(skillsCatalog ? { skills_catalog: skillsCatalog } : {}),
         isolation: settings,
         pwsh_access: pwsh,
         ...(enabledTiers.length ? { pwsh_warning: `已开启远程命令执行（${enabledTiers.join(" / ")}）。Windows WRITE_RESTRICTED 沙盒仅限制写入，不限制读取当前账户其他文件与联网；且命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。${pwsh.read_only ? "注意：只读档开启命令仍具备本机账户读取与联网能力。" : ""}` } : {}),
-        workspaces: entries,
+        workspaces: entries.map(entry => ({
+          ...entry,
+          ...(typeof entry.workspace === "string" ? { build_profiles: findWorkspaceBuildProfiles(config, entry.workspace) } : {})
+        })),
         tasks: visible.map(task => {
           const idle = Math.max(0, (now - (task.lastActiveAt ?? task.createdAt)) / 3_600_000);
           const enabled = workspacePwshEnabled(config, task.workspace), writable = workspaceAccess(config, task.workspace) === "read-write";
@@ -423,6 +602,7 @@ export class ToolBridge {
               ...(task.snapshotCommit ? { snapshot_commit: task.snapshotCommit.slice(0, 8) } : {}),
               label: task.label, idle_hours: idle, expires_in_hours: null, snapshot: null,
               pwsh_available: enabled, pwsh_sandbox: sandbox, ...(boundary ? { pwsh_boundary: boundary } : {}),
+              ...(task.verification ? { verification: task.verification } : {}),
               recovery_state: recoveryState, ...(recoveryHint ? { recovery_hint: recoveryHint } : {}),
               status: writable ? "可继续编辑" : "仅可审阅或收尾"
             };
@@ -436,6 +616,7 @@ export class ToolBridge {
             label: task.label, idle_hours: idle, expires_in_hours: Math.max(0, settings.implicit_task_ttl_hours - idle),
             snapshot: task.snap ? { ref: task.snap.ref, commit: task.snap.commit.slice(0, 8), files: task.snap.files, skipped: task.snap.skipped } : null,
             pwsh_available: enabled, pwsh_sandbox: sandbox, ...(boundary ? { pwsh_boundary: boundary } : {}),
+            ...(task.verification ? { verification: task.verification } : {}),
             recovery_state: recovery.recovery_state, ...(recovery.recovery_hint ? { recovery_hint: recovery.recovery_hint } : {}),
             status: writable ? "可继续编辑" : "仅可审阅或收尾"
           };
@@ -459,14 +640,8 @@ export class ToolBridge {
       const target = task ? task.mode === "worktree" ? task.worktreeDir : task.workspace : root;
       const handle = task ? await this.manager.ensureHandle(task) : await this.ctx.agents.create({ sessionId: `gemini-bridge-read-${randomUUID()}`, meta: { cwd: target }, setup: (_ctx, agent) => { agent.session.append("sandbox/mode", { mode: "read-only" }); } });
       try {
-        const started = performance.now();
-        const output: string[] = [];
-        for (let index = 0; index < args.ops.length; index++) {
-          if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
-            output.push(`本批耗时已接近上限，已停止后续操作；请从第 ${index + 1} 个操作重新提交剩余 ops。`);
-            break;
-          }
-          const op = args.ops[index];
+        // 先统一完成全部入参路径安全校验，再利用 dsh 0.3.x 批量接口并发执行只读操作。
+        const planned = args.ops.map(op => {
           let params: Record<string, unknown>;
           if (op.kind === "read") {
             if (!op.file_path) throw new BridgeError("ARGUMENT_REQUIRED", "read 必须提供 file_path。");
@@ -477,7 +652,18 @@ export class ToolBridge {
             if (op.include && /,(?![^{}]*\})/.test(op.include)) throw new BridgeError("INCLUDE_INVALID", "include 只支持单个 glob；多后缀请使用 *.{ts,js}。");
             params = { pattern: op.pattern, path: op.file_path ? assertFileAllowed(target, op.file_path, config, true) : target, ...(op.kind === "grep" && op.include ? { include: op.include } : {}) };
           }
-          const result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: op.kind, arguments: params, agent: handle.agent, signal: this.signal(30000) }));
+          return { op, name: op.kind as DshToolName, args: params };
+        });
+        const started = performance.now();
+        const output: string[] = [];
+        const results = await this.executeDshBatch(planned.map(item => ({ name: item.name, args: item.args })), handle.agent, this.signal(30000), 6);
+        for (let index = 0; index < planned.length; index++) {
+          if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
+            output.push(`本批耗时已接近上限，已停止后续输出；请从第 ${index + 1} 个操作重新提交剩余 ops。`);
+            break;
+          }
+          const { op } = planned[index];
+          const result = this.unwrap(results[index]);
           let text = result.content.map(block => block.text).join("\n");
           if (op.kind !== "read") {
             const value = result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {};
@@ -493,28 +679,165 @@ export class ToolBridge {
             } else text = sanitizeSearchOutput(text, target, config.security.blocked_file_patterns, config.projectRoot, Boolean(task));
           }
           output.push(`操作 ${index + 1}（${op.kind}）：\n${stripSpill(text)}`);
-          if (Buffer.byteLength(output.join("\n")) > MAX_OUTPUT_BYTES - 1024 && index + 1 < args.ops.length) { output.push(`本批已停止后续操作；请从第 ${index + 2} 个操作重新提交剩余 ops。`); break; }
+          if (Buffer.byteLength(output.join("\n")) > MAX_OUTPUT_BYTES - 1024 && index + 1 < planned.length) { output.push(`本批已停止后续操作；请从第 ${index + 2} 个操作重新提交剩余 ops。`); break; }
         }
         return output.join("\n\n");
       } finally { if (!task) await handle.dispose(); }
     }
+    if (name === "dsh_explore") {
+      const args = z.object(toolShapes.dsh_explore).strict().parse(raw);
+      const { root, task } = this.resolveToolWorkspace(config, args, { noteAudit });
+      if (task) this.manager.touch(task);
+      const target = task ? task.mode === "worktree" ? task.worktreeDir : task.workspace : root;
+      const handle = task ? await this.manager.ensureHandle(task) : await this.ctx.agents.create({ sessionId: `gemini-bridge-explore-${randomUUID()}`, meta: { cwd: target }, setup: (_ctx, agent) => { agent.session.append("sandbox/mode", { mode: "read-only" }); } });
+      try {
+        const explored = await runExploreScript({
+          config,
+          targetRoot: target,
+          workspaceRoot: root,
+          isTask: Boolean(task),
+          script: args.script,
+          maxCalls: args.max_calls,
+          parentSignal: this.signal(28_000),
+          adapter: {
+            read: async (safeFile, opts, signal) => {
+              const res = this.unwrap(await this.executeDshTool("read", {
+                file_path: safeFile,
+                ...(opts.offset === undefined ? {} : { offset: opts.offset }),
+                ...(opts.limit === undefined ? {} : { limit: opts.limit })
+              }, handle.agent, signal));
+              return res.content.map(block => block.text).join("\n");
+            },
+            glob: async (pattern, safeDir, signal) => {
+              const res = this.unwrap(await this.executeDshTool("glob", { pattern, path: safeDir ?? target }, handle.agent, signal));
+              const value = res.value && typeof res.value === "object" ? res.value as Record<string, unknown> : {};
+              return {
+                paths: Array.isArray(value.paths) ? value.paths.filter((item): item is string => typeof item === "string") : undefined,
+                rawText: res.content.map(block => block.text).join("\n")
+              };
+            },
+            grep: async (pattern, safeDir, include, signal) => {
+              const res = this.unwrap(await this.executeDshTool("grep", { pattern, path: safeDir ?? target, ...(include ? { include } : {}) }, handle.agent, signal));
+              const value = res.value && typeof res.value === "object" ? res.value as Record<string, unknown> : {};
+              const matches = Array.isArray(value.matches)
+                ? value.matches.flatMap(item => {
+                  if (!item || typeof item !== "object") return [];
+                  const m = item as Record<string, unknown>;
+                  if (typeof m.path !== "string") return [];
+                  return [{ path: m.path, lineNumber: Number(m.lineNumber ?? 0), line: String(m.line ?? "") }];
+                })
+                : undefined;
+              return { matches, rawText: res.content.map(block => block.text).join("\n") };
+            }
+          }
+        });
+        noteAudit({ explore_calls: explored.callsUsed });
+        return explored.output;
+      } finally { if (!task) await handle.dispose(); }
+    }
+    if (name === "dsh_build") {
+      const args = z.object(toolShapes.dsh_build).strict().parse(raw);
+      const { root, task } = this.resolveToolWorkspace(config, args, { lockedDefaultRoot, noteAudit });
+      if (task) this.manager.touch(task);
+      const workdirBase = task && task.mode === "worktree" ? task.worktreeDir : root;
+      const modifiedBuildFiles = task && task.mode === "in-place"
+        ? (() => {
+          try {
+            const manifest = JSON.parse(fs.readFileSync(path.join(task.backupDir, "manifest.json"), "utf8").replace(/^\uFEFF/, "")) as { entries?: Array<{ path: string }> };
+            return detectModifiedBuildFiles((manifest.entries ?? []).map(entry => entry.path));
+          } catch { return []; }
+        })()
+        : task && task.mode === "worktree"
+          ? await (async () => {
+            try {
+              const changes = parseStatusZ(await runSafeHostGit(task, ["status", "--porcelain=v1", "-z"]));
+              return detectModifiedBuildFiles(changes.map(c => c.file));
+            } catch { return []; }
+          })()
+          : [];
+      const buildStartedAt = Date.now();
+      let settledByCallback = false;
+      const outcome = await this.builds.run({
+        config,
+        workspaceRoot: root,
+        workdirBase,
+        ...(task ? { taskId: task.id } : {}),
+        profile: args.profile,
+        step: args.step,
+        ...(args.target !== undefined ? { target: args.target } : {}),
+        ...(args.foreground_ms !== undefined ? { foregroundMs: args.foreground_ms } : {}),
+        modifiedBuildFiles,
+        onSettled: ({ status, exitCode }) => {
+          settledByCallback = true;
+          if (!task || task.state !== "active") return;
+          if (task.verification && task.verification.updatedAt > buildStartedAt) return;
+          const ok = status === "completed" && exitCode === 0;
+          this.manager.setVerification(task, {
+            status: ok ? "verified" : "failed",
+            updatedAt: Date.now(),
+            profile: args.profile,
+            step: args.step,
+            summary: ok ? "构建通过" : (status === "killed" ? "构建已终止" : `退出码 ${exitCode ?? "未知"}`)
+          });
+        },
+        runSandboxCommand: async (command, description, workdirRel, timeoutMs) => {
+          const workdir = assertFileAllowed(workdirBase, workdirRel || ".", config, true);
+          const access = workspaceAccess(config, root);
+          if (!access || !workspacePwshEnabled(config, root)) throw new BridgeError("PWSH_DISABLED", "当前档位未开启 enable_pwsh，无法运行 sandbox 构建。");
+          const git = await probeGit(root);
+          const sandboxMode: SandboxMode = access === "read-write" && (task?.mode === "worktree" || git.kind === "none" || git.kind === "unborn") ? "workspace-write" : "read-only";
+          if (task && access === "read-write" && (task.mode === "worktree" || !task.git)) {
+            const handle = await this.manager.ensureHandle(task);
+            return (await this.runPwshJob(handle.agent, workdir, { command, description, timeout_ms: timeoutMs, run_in_background: false })).text;
+          }
+          return this.runTemporaryPwsh(workdirBase, root, workdir, sandboxMode, { command, description, timeout_ms: timeoutMs, run_in_background: false });
+        }
+      });
+      if (task && !outcome.detached && !settledByCallback) {
+        this.manager.setVerification(task, {
+          status: outcome.exitCode === 0 ? "verified" : "failed",
+          updatedAt: Date.now(),
+          profile: args.profile,
+          step: args.step,
+          summary: outcome.exitCode === 0 ? "构建通过" : `退出码 ${outcome.exitCode ?? "未知"}`
+        });
+      }
+      return outcome.text;
+    }
     if (name === "dsh_edit") {
       const args = z.object(toolShapes.dsh_edit).strict().parse(raw);
+      const hasOps = Array.isArray(args.ops) && args.ops.length > 0;
+      const hasPatch = typeof args.patch === "string" && args.patch.length > 0;
+      if (hasOps === hasPatch) {
+        throw new BridgeError("ARGUMENT_CONFLICT", "dsh_edit 必须且只能提供 ops 或 patch 其中之一。");
+      }
       const { root, usedDefault, task: existing } = this.resolveToolWorkspace(config, args, {
         requireWritable: true,
         verifyTaskWorkspaceExists: true,
         lockedDefaultRoot,
         noteAudit
       });
-      // 在创建资源前拒绝缺字段的操作，避免输入错误留下无意义分支。
-      for (const op of args.ops) {
-        if (op.kind === "edit" && (op.old_string === undefined || op.old_string === "" || op.new_string === undefined) || op.kind === "write" && op.content === undefined) throw new BridgeError("ARGUMENT_REQUIRED", "edit 需要非空 old_string 与 new_string；write 需要 content。");
-        if (op.kind !== "delete" && op.recursive !== undefined) throw new BridgeError("ARGUMENT_CONFLICT", "仅 delete 操作支持 recursive 参数。");
-        if (op.kind === "delete" && (op.old_string !== undefined || op.new_string !== undefined || op.content !== undefined || op.replace_all !== undefined)) throw new BridgeError("ARGUMENT_CONFLICT", "delete 操作不支持 content、old_string、new_string 或 replace_all 参数。");
-        if (op.kind === "delete") assertDeletePath(root, path.resolve(root, op.file_path), fs.lstatSync(root));
-        const checked = assertFileAllowed(root, op.file_path, config); requireWritable(config, checked);
-        if (op.kind === "delete" && normalizedPath(checked) === normalizedPath(root)) throw new BridgeError("DELETE_ROOT_FORBIDDEN", "禁止删除工作区或任务根目录本身。");
+      if (hasOps) {
+        // 在创建资源前拒绝缺字段的操作，避免输入错误留下无意义分支。
+        for (const op of args.ops!) {
+          if (op.kind === "edit" && (op.old_string === undefined || op.old_string === "" || op.new_string === undefined) || op.kind === "write" && op.content === undefined) throw new BridgeError("ARGUMENT_REQUIRED", "edit 需要非空 old_string 与 new_string；write 需要 content。");
+          if (op.kind !== "delete" && op.recursive !== undefined) throw new BridgeError("ARGUMENT_CONFLICT", "仅 delete 操作支持 recursive 参数。");
+          if (op.kind === "delete" && (op.old_string !== undefined || op.new_string !== undefined || op.content !== undefined || op.replace_all !== undefined)) throw new BridgeError("ARGUMENT_CONFLICT", "delete 操作不支持 content、old_string、new_string 或 replace_all 参数。");
+          if (op.kind === "delete") assertDeletePath(root, path.resolve(root, op.file_path), fs.lstatSync(root));
+          const checked = assertFileAllowed(root, op.file_path, config); requireWritable(config, checked);
+          if (op.kind === "delete" && normalizedPath(checked) === normalizedPath(root)) throw new BridgeError("DELETE_ROOT_FORBIDDEN", "禁止删除工作区或任务根目录本身。");
+        }
       }
+      // patch 模式在 acquire 创建任务与任何写入前完成全量零写入预检。
+      const preflightRoot = existing ? (existing.mode === "worktree" ? existing.worktreeDir : existing.workspace) : root;
+      const preflightMode: "in-place" | "worktree" = existing ? existing.mode : (useWorktree(config, root) && (await probeGit(root)).kind === "root" ? "worktree" : "in-place");
+      const plannedPatch = hasPatch ? preflightPatch(args.patch!, preflightRoot, root, config, preflightMode) : undefined;
+      if (plannedPatch?.some(item => item.kind === "delete")) {
+        if (this.manager.hasLiveJobs(root)) {
+          throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令或构建，已拒绝补丁删除；请先等待完成或通过 dsh_job_kill 结束。");
+        }
+      }
+
       const automatic = !args.task_id, reused = automatic && Boolean(this.manager.reusable(root)), task = existing ?? await this.manager.acquire(config, root, args.label);
       this.manager.touch(task);
       if (normalizedPath(task.workspace) !== normalizedPath(root)) throw new BridgeError("TASK_WORKSPACE_MISMATCH", "task_id 与 workspace 不匹配。");
@@ -532,44 +855,140 @@ export class ToolBridge {
       catch (error) { throw new BridgeError(errorCode(error), lines.join("\n") + "\n" + errorText(error)); }
       const started = performance.now();
       let failures = 0;
-      for (let index = 0; index < args.ops.length; index++) {
-        const op = args.ops[index];
-        if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
-          failures++;
-          lines.push(`未执行：${op.file_path}（本批耗时已接近上限，请重新提交该操作）`);
-          continue;
+      const modifiedPaths: string[] = [];
+
+      if (plannedPatch) {
+        // 若 acquire 后新建了 Worktree，补丁目标路径按实际 targetRoot 再做一次校验。
+        const effectiveActions = normalizedPath(targetRoot) === normalizedPath(preflightRoot)
+          ? plannedPatch
+          : preflightPatch(args.patch!, targetRoot, task.workspace, config, task.mode);
+        for (const action of effectiveActions) {
+          try {
+            if (action.kind === "delete") {
+              const checkJobs = () => {
+                if (this.manager.hasLiveJobs(task.workspace)) throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令或构建，已拒绝补丁删除。");
+              };
+              checkJobs();
+              if (task.mode === "in-place") await executeInPlaceDelete(task, config, action.targetPath, false, checkJobs);
+              else executeWorktreeDelete(task, config, action.targetPath, false);
+              modifiedPaths.push(action.targetPath);
+              lines.push(`成功：${action.targetPath}（补丁已删除文件）。`);
+              continue;
+            }
+            const file = task.mode === "in-place" ? assertSafeInPlaceTarget(task.workspace, action.targetPath, config, { allowMissing: true, checkWritable: true }) : assertFileAllowed(targetRoot, action.targetPath, config);
+            if (task.mode === "worktree") requireWritable(config, path.resolve(task.workspace, path.relative(targetRoot, file)));
+            if (fs.existsSync(file)) {
+              this.unwrap(await this.executeDshTool("read", { file_path: file }, handle.agent, this.signal(30000)));
+            }
+            const guard = task.mode === "in-place" ? await prepareInPlaceWrite(task, config, action.targetPath) : undefined;
+            try {
+              this.unwrap(await this.executeDshTool("write", { file_path: file, content: action.content }, handle.agent, this.signal(30000)));
+            } catch (error) { guard?.settle(false); throw error; }
+            guard?.settle(true);
+            modifiedPaths.push(action.targetPath);
+            lines.push(`成功：${action.targetPath}（${action.movedFrom ? `由 ${action.movedFrom} 移动并更新，` : ""}修改前 ${action.beforeLines} 行，修改后 ${action.afterLines} 行）。`);
+          } catch (error) {
+            failures++;
+            lines.push(`失败：${action.targetPath}（${errorCode(error)}）：${errorText(error)}`);
+          }
         }
-        try {
-          if (op.kind === "delete") {
-            const checkJobs = () => {
-              const busy = this.manager.hasLiveJobs(task.workspace);
-              if (busy) throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令，为避免并发竞争或文件占用，请先等待完成或通过 dsh_job_kill 结束后再执行删除。");
-            };
-            checkJobs();
-            const deleted = task.mode === "in-place" ? await executeInPlaceDelete(task, config, op.file_path, Boolean(op.recursive), checkJobs) : executeWorktreeDelete(task, config, op.file_path, Boolean(op.recursive));
-            if (deleted.kind === "file") lines.push(`成功：${op.file_path}（已删除文件；各文件独立生效）。`);
-            else if (task.mode === "in-place") lines.push(`成功：${op.file_path}（已删除目录，共清理 ${deleted.deletedFiles} 个文件、${deleted.deletedDirs} 个目录；各文件独立生效）。`);
-            else if (deleted.deletedFiles === 0) lines.push(`成功：${op.file_path}（已在隔离副本删除空目录，共清理 0 个文件、${deleted.deletedDirs} 个目录；Git 不跟踪空目录，主工作区未改动）。`);
-            else lines.push(`成功：${op.file_path}（已在隔离副本删除目录，共清理 ${deleted.deletedFiles} 个文件、${deleted.deletedDirs} 个目录；合并快照分支后才影响主工作区）。`);
+      } else {
+        for (let index = 0; index < args.ops!.length; index++) {
+          const op = args.ops![index];
+          if (index > 0 && performance.now() - started > BATCH_TIME_BUDGET_MS) {
+            failures++;
+            lines.push(`未执行：${op.file_path}（本批耗时已接近上限，请重新提交该操作）`);
             continue;
           }
-          const file = task.mode === "in-place" ? assertSafeInPlaceTarget(task.workspace, op.file_path, config, { allowMissing: true, checkWritable: true }) : assertFileAllowed(targetRoot, op.file_path, config);
-          if (task.mode === "worktree") requireWritable(config, path.resolve(task.workspace, path.relative(targetRoot, file)));
-          if (automatic && op.kind === "edit" && fs.existsSync(file)) this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: "read", arguments: { file_path: file }, agent: handle.agent, signal: this.signal(30000) }));
-          const params = op.kind === "write" ? { file_path: file, content: op.content } : { file_path: file, old_string: op.old_string, new_string: op.new_string, ...(op.replace_all === undefined ? {} : { replace_all: op.replace_all }) };
-          const guard = task.mode === "in-place" ? await prepareInPlaceWrite(task, config, op.file_path) : undefined;
-          let result: DshToolResult & { isError: false };
           try {
-            result = this.unwrap(await this.ctx.tools.execute({ callId: `call-${randomUUID()}`, name: op.kind, arguments: params, agent: handle.agent, signal: this.signal(30000) }));
-          } catch (error) { guard?.settle(false); throw error; }
-          guard?.settle(true);
-          const value = result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {};
-          const countLines = (value: unknown) => typeof value !== "string" || value.length === 0 ? 0 : (value.endsWith("\n") ? value.slice(0, -1) : value).split("\n").length;
-          const before = countLines(value.before), after = countLines(value.after);
-          lines.push(`成功：${op.file_path}（修改前 ${before} 行，修改后 ${after} 行；各文件独立生效）。`);
-        } catch (error) { failures++; lines.push(`失败：${op.file_path}（${errorCode(error)}）：${errorText(error)}`); }
+            if (op.kind === "delete") {
+              const checkJobs = () => {
+                const busy = this.manager.hasLiveJobs(task.workspace);
+                if (busy) throw new BridgeError("JOBS_RUNNING", "当前工作区存在运行中的后台命令，为避免并发竞争或文件占用，请先等待完成或通过 dsh_job_kill 结束后再执行删除。");
+              };
+              checkJobs();
+              const deleted = task.mode === "in-place" ? await executeInPlaceDelete(task, config, op.file_path, Boolean(op.recursive), checkJobs) : executeWorktreeDelete(task, config, op.file_path, Boolean(op.recursive));
+              modifiedPaths.push(op.file_path);
+              if (deleted.kind === "file") lines.push(`成功：${op.file_path}（已删除文件；各文件独立生效）。`);
+              else if (task.mode === "in-place") lines.push(`成功：${op.file_path}（已删除目录，共清理 ${deleted.deletedFiles} 个文件、${deleted.deletedDirs} 个目录；各文件独立生效）。`);
+              else if (deleted.deletedFiles === 0) lines.push(`成功：${op.file_path}（已在隔离副本删除空目录，共清理 0 个文件、${deleted.deletedDirs} 个目录；Git 不跟踪空目录，主工作区未改动）。`);
+              else lines.push(`成功：${op.file_path}（已在隔离副本删除目录，共清理 ${deleted.deletedFiles} 个文件、${deleted.deletedDirs} 个目录；合并快照分支后才影响主工作区）。`);
+              continue;
+            }
+            const file = task.mode === "in-place" ? assertSafeInPlaceTarget(task.workspace, op.file_path, config, { allowMissing: true, checkWritable: true }) : assertFileAllowed(targetRoot, op.file_path, config);
+            if (task.mode === "worktree") requireWritable(config, path.resolve(task.workspace, path.relative(targetRoot, file)));
+            if (automatic && op.kind === "edit" && fs.existsSync(file)) this.unwrap(await this.executeDshTool("read", { file_path: file }, handle.agent, this.signal(30000)));
+            const params = op.kind === "write" ? { file_path: file, content: op.content } : { file_path: file, old_string: op.old_string, new_string: op.new_string, ...(op.replace_all === undefined ? {} : { replace_all: op.replace_all }) };
+            const guard = task.mode === "in-place" ? await prepareInPlaceWrite(task, config, op.file_path) : undefined;
+            let result: DshToolResult & { isError: false };
+            try {
+              result = this.unwrap(await this.executeDshTool(op.kind, params, handle.agent, this.signal(30000)));
+            } catch (error) { guard?.settle(false); throw error; }
+            guard?.settle(true);
+            modifiedPaths.push(op.file_path);
+            const value = result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {};
+            const countLines = (val: unknown) => typeof val !== "string" || val.length === 0 ? 0 : (val.endsWith("\n") ? val.slice(0, -1) : val).split("\n").length;
+            const before = countLines(value.before), after = countLines(value.after);
+            lines.push(`成功：${op.file_path}（修改前 ${before} 行，修改后 ${after} 行；各文件独立生效）。`);
+          } catch (error) { failures++; lines.push(`失败：${op.file_path}（${errorCode(error)}）：${errorText(error)}`); }
+        }
+      }
+      if (modifiedPaths.length > 0) {
+        this.manager.setVerification(task, { status: "unverified", updatedAt: Date.now() });
       }
       if (failures) throw new BridgeError("BATCH_PARTIAL_FAILURE", lines.join("\n"));
+
+      // 若调用方指定了 verify_profile，编辑全部成功后同回合内立即触发受控构建并返回诊断结果。
+      if (args.verify_profile) {
+        const step = args.verify_step ?? "build";
+        const buildStartedAt = Date.now();
+        let settledByCallback = false;
+        try {
+          const outcome = await this.builds.run({
+            config,
+            workspaceRoot: root,
+            workdirBase: targetRoot,
+            taskId: task.id,
+            profile: args.verify_profile,
+            step,
+            modifiedBuildFiles: detectModifiedBuildFiles(modifiedPaths),
+            onSettled: ({ status, exitCode }) => {
+              settledByCallback = true;
+              if (task.state !== "active") return;
+              if (task.verification && task.verification.updatedAt > buildStartedAt) return;
+              const ok = status === "completed" && exitCode === 0;
+              this.manager.setVerification(task, {
+                status: ok ? "verified" : "failed",
+                updatedAt: Date.now(),
+                profile: args.verify_profile,
+                step,
+                summary: ok ? "构建通过" : (status === "killed" ? "构建已终止" : `退出码 ${exitCode ?? "未知"}`)
+              });
+            },
+            runSandboxCommand: async (command, description, workdirRel, timeoutMs) => {
+              const workdir = assertFileAllowed(targetRoot, workdirRel || ".", config, true);
+              const access = workspaceAccess(config, root);
+              if (!access || !workspacePwshEnabled(config, root)) throw new BridgeError("PWSH_DISABLED", "当前档位未开启 enable_pwsh，无法运行 sandbox 验证。");
+              if (access === "read-write" && (task.mode === "worktree" || !task.git)) {
+                return (await this.runPwshJob(handle.agent, workdir, { command, description, timeout_ms: timeoutMs, run_in_background: false })).text;
+              }
+              return this.runTemporaryPwsh(targetRoot, root, workdir, "read-only", { command, description, timeout_ms: timeoutMs, run_in_background: false });
+            }
+          });
+          if (!outcome.detached && !settledByCallback) {
+            this.manager.setVerification(task, {
+              status: outcome.exitCode === 0 ? "verified" : "failed",
+              updatedAt: Date.now(),
+              profile: args.verify_profile,
+              step,
+              summary: outcome.exitCode === 0 ? "构建通过" : `退出码 ${outcome.exitCode ?? "未知"}`
+            });
+          }
+          lines.push("", outcome.text);
+        } catch (error) {
+          lines.push("", `[内联验证未执行] ${errorCode(error)}：${errorText(error)}`);
+        }
+      }
       return lines.join("\n");
     }
     if (name === "dsh_review") { const args = z.object(toolShapes.dsh_review).strict().parse(raw); return this.manager.reviewTask(config, args.task_id, args.file_path, args.page); }
@@ -612,25 +1031,41 @@ export class ToolBridge {
     }
     if (name === "dsh_job") {
       const args = z.object(toolShapes.dsh_job).strict().parse(raw);
-      const owned = this.collectOwnedJobs(config, false);
-      if (args.action === "list") return JSON.stringify(owned.map(({ job, source }) => ({ ...job, ...(source.taskId ? { task_id: source.taskId } : { workspace: source.workspace }) })), null, 2);
+      if (args.action === "list") {
+        const dshJobs = this.collectOwnedJobs(config, false).map(({ job, source }) => ({ ...job, ...(source.taskId ? { task_id: source.taskId } : { workspace: source.workspace }) }));
+        const buildJobs = this.builds.listJobs(config, false).map(job => ({ ...job, ...(job.taskId ? { task_id: job.taskId } : {}) }));
+        return JSON.stringify([...buildJobs, ...dshJobs], null, 2);
+      }
       if (!args.job_id) throw new BridgeError("ARGUMENT_REQUIRED", "读取后台任务输出必须提供 job_id。");
+      if (this.builds.owns(args.job_id)) {
+        return this.builds.readJob(config, args.job_id, args.wait_ms, { diagnose: args.diagnose, tailLines: args.tail_lines });
+      }
+      const owned = this.collectOwnedJobs(config, false);
       const found = owned.find(({ job }) => job.id === args.job_id);
       if (!found) throw new BridgeError("JOB_NOT_OWNED", "后台任务不存在或不属于本桥接器的活跃任务。");
-      const caller = found.source.handle.agent;
+      const caller = found.source.handle.agent.id;
       if (args.wait_ms) await this.ctx.jobs.wait(found.job.id, args.wait_ms, caller, this.signal(args.wait_ms + 1000));
-      return JSON.stringify(this.ctx.jobs.read(found.job.id, caller));
+      const read = this.ctx.jobs.read(found.job.id, caller);
+      return JSON.stringify({
+        text: this.formatJobRead(read),
+        lossy: read.lossy,
+        ...(read.result !== undefined ? { result: read.result } : {}),
+        snapshot: read.job
+      }, null, 2);
     }
     const args = z.object(toolShapes.dsh_job_kill).strict().parse(raw);
+    if (this.builds.owns(args.job_id)) {
+      return this.builds.killJob(args.job_id, "用户通过桥接器停止构建任务");
+    }
     const found = this.collectOwnedJobs(config, true).find(({ job }) => job.id === args.job_id);
     if (!found) throw new BridgeError("JOB_NOT_OWNED", "后台任务不存在或不属于本桥接器的活跃任务。");
-    return this.ctx.jobs.kill(found.job.id, found.source.handle.agent, "用户通过桥接器停止后台任务");
+    return this.ctx.jobs.kill(found.job.id, found.source.handle.agent.id, "用户通过桥接器停止后台任务");
   }
   private collectOwnedJobs(config: BridgeConfig, includeRemovedWorkspaces: boolean) {
     const seen = new Set<string>();
     return this.manager.activeJobSources()
       .filter(source => includeRemovedWorkspaces || config.allowed_workspaces.some(root => isWithin(root, source.workspace)))
-      .flatMap(source => this.ctx.jobs.list(source.handle.agent).flatMap(job => {
+      .flatMap(source => this.ctx.jobs.list(source.handle.agent.id).flatMap(job => {
         if (seen.has(job.id)) return [];
         seen.add(job.id);
         return [{ job, source }];
@@ -644,7 +1079,7 @@ export class ToolBridge {
       if (!Object.hasOwn(toolShapes, name)) throw new BridgeError("TOOL_UNKNOWN", "工具不存在。");
       const tool = name as ToolName;
       const checked = z.object(toolShapes[tool]).strict().parse(raw) as Record<string, unknown>;
-      const ghost = tool === "dsh_ghost_see" || tool === "dsh_ghost_act";
+      const ghost = tool === "dsh_ghost_see" || tool === "dsh_ghost_act" || tool === "dsh_mcp" || tool === "dsh_mcp_act";
       const reservation = ghost ? undefined : this.reserveLocks(this.getConfig(), tool, checked);
       const noteAudit = (extra: Record<string, string | number | boolean>) => { auditExtra = { ...auditExtra, ...extra }; };
       const operation = async () => {
@@ -666,7 +1101,10 @@ export class ToolBridge {
     }
     try {
       const args = name === "dsh_ghost_see" || name === "dsh_ghost_act"
-        ? { tool: raw.tool, include_images: raw.include_images, arguments_json: raw.arguments_json } : raw;
+        ? { tool: raw.tool, include_images: raw.include_images, arguments_json: raw.arguments_json }
+        : name === "dsh_mcp" || name === "dsh_mcp_act"
+          ? { action: raw.action, server: raw.server, tool: raw.tool, include_images: raw.include_images, arguments_json: raw.arguments_json }
+          : raw;
       this.audit.record(name, args, Math.round(performance.now() - start), code, auditExtra);
     } catch {
       const first = reply.content.find(block => block.type === "text");
@@ -726,8 +1164,13 @@ export class ToolBridge {
   }
   async dispose(): Promise<void> {
     this.stopAccepting();
-    try { await this.ghost.close("dispose"); }
-    finally {
+    try {
+      await Promise.allSettled([
+        this.ghost.close("dispose"),
+        this.builds.dispose(),
+        this.mcpGateway.dispose()
+      ]);
+    } finally {
       await Promise.allSettled([...this.inFlight, ...(this.reaping ? [this.reaping] : [])]);
       await this.manager.dispose();
     }
