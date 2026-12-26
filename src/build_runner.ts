@@ -4,7 +4,7 @@ import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import type { BridgeConfig, BuildProfileConfig, BuildStepName } from "./types.js";
 import { assertFileAllowed, buildSettings, isWithin, normalizedPath, requireWritable, validateExternalBinaryPath } from "./config_loader.js";
-import { BridgeError, redact } from "./common.js";
+import { BridgeError, errorCode, errorText, redact } from "./common.js";
 import { isBuildControlFile, summarizeBuildOutput } from "./build_diagnostics.js";
 
 const MAX_RING_BYTES = 512 * 1024;
@@ -37,6 +37,15 @@ export interface BuildJobView {
   readonly logPath: string;
 }
 
+export interface SandboxCommandOutcome {
+  readonly detached: boolean;
+  readonly jobId: string;
+  readonly status: BuildJobView["status"];
+  readonly exitCode: number | null;
+  readonly text: string;
+  readonly detail?: string;
+}
+
 export interface BuildRunRequest {
   readonly config: BridgeConfig;
   readonly workspaceRoot: string;
@@ -47,8 +56,9 @@ export interface BuildRunRequest {
   readonly target?: string;
   readonly foregroundMs?: number;
   readonly modifiedBuildFiles?: readonly string[];
+  readonly onStarted?: (outputs: readonly string[]) => void;
   readonly onSettled?: (result: { status: BuildJobView["status"]; exitCode: number | null }) => void;
-  readonly runSandboxCommand?: (command: string, description: string, workdirRel: string, timeoutMs: number) => Promise<string>;
+  readonly runSandboxCommand?: (command: string, description: string, workdirRel: string, timeoutMs: number) => Promise<SandboxCommandOutcome>;
 }
 
 export interface BuildRunOutcome {
@@ -82,6 +92,30 @@ interface InternalBuildJob {
   done: Promise<void>;
   markDone: () => void;
   killRequested: boolean;
+  onSettled?: BuildRunRequest["onSettled"];
+}
+
+function formatSandboxStatusSuffix(status: BuildJobView["status"], exitCode: number | null, detail?: string): string {
+  let label: string;
+  if (status === "killed") label = "已终止";
+  else if (status === "failed" && exitCode === null) label = "执行失败";
+  else if (status === "completed" && exitCode === null) label = "退出码未知";
+  else return "";
+  const reason = detail ? `（${redact(detail)}）` : "";
+  return `\n[构建状态：${label}${reason}]`;
+}
+
+export function formatVerificationSummary(status: BuildJobView["status"], exitCode?: number | null): string {
+  if (status === "completed" && exitCode === 0) return "构建通过";
+  if (status === "killed") return "构建已终止";
+  if (exitCode == null) return "退出码未知";
+  return `退出码 ${exitCode}`;
+}
+
+function recordStarted(request: BuildRunRequest, outputs: readonly string[]): string {
+  try { request.onStarted?.(outputs); }
+  catch (error) { return redact(`\n登记构建输出失败（${errorCode(error)}）：${errorText(error)}\n`); }
+  return "";
 }
 
 function stripBridgeSecrets(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -204,6 +238,61 @@ function resolveSpawnArgv(finalArgv: readonly string[]): readonly string[] {
   return finalArgv;
 }
 
+function assertNoLinksAlong(root: string, target: string, errorCode: string, message: string): void {
+  if (!isWithin(root, target)) throw new BridgeError(errorCode, message);
+  let current = root;
+  for (const part of path.relative(root, target).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new BridgeError(errorCode, message);
+    }
+  }
+}
+
+function assertBuildOutputsSafe(
+  workdirBase: string,
+  workspaceRoot: string,
+  outputs: readonly string[],
+  config: BridgeConfig,
+  requireWritableOutputs: boolean
+): void {
+  const realBase = fs.realpathSync.native(workdirBase);
+  for (const outRel of outputs) {
+    const cleanRel = outRel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+    if (!cleanRel || cleanRel === "." || cleanRel.split("/").includes("..") || cleanRel.includes(":")) {
+      throw new BridgeError("BUILD_OUTPUT_INVALID", `构建输出目录配置无效：${outRel}`);
+    }
+    const logical = path.resolve(realBase, cleanRel);
+    assertNoLinksAlong(realBase, logical, "BUILD_OUTPUT_INVALID", `构建输出目录（${outRel}）包含符号链接或目录联接，已拒绝启动。`);
+    let physical: string;
+    try {
+      physical = assertFileAllowed(realBase, cleanRel, config, false);
+    } catch {
+      throw new BridgeError("BUILD_OUTPUT_INVALID", `构建输出目录（${outRel}）越界、指向禁入位置或命中敏感规则，已拒绝启动。`);
+    }
+    if (normalizedPath(physical) === normalizedPath(realBase)) {
+      throw new BridgeError("BUILD_OUTPUT_INVALID", `构建输出目录（${outRel}）不得指向工作区根目录本身。`);
+    }
+    if (requireWritableOutputs) {
+      const policyOut = normalizedPath(realBase) === normalizedPath(workspaceRoot)
+        ? physical
+        : path.resolve(workspaceRoot, path.relative(realBase, physical));
+      try {
+        requireWritable(config, policyOut);
+      } catch {
+        throw new BridgeError("BUILD_HOST_READONLY_DENIED", `构建输出目录（${outRel}）位于只读或未授权目录内，已拒绝以宿主权限构建。`);
+      }
+    }
+  }
+}
+
 export class BuildRunner {
   private readonly jobs = new Map<string, InternalBuildJob>();
   private readonly envCache = new Map<string, { mtimeMs: number; env: Record<string, string> }>();
@@ -314,10 +403,10 @@ export class BuildRunner {
       .map(job => this.viewOf(job));
   }
 
-  hasLiveJobs(workspace: string): boolean {
+  hasLiveJobs(workspace: string, taskId?: string): boolean {
     for (const job of this.jobs.values()) {
       if ((job.status === "running" || job.status === "stopping")
-        && (isWithin(workspace, job.workspace) || isWithin(job.workspace, workspace))) {
+        && ((taskId && job.taskId === taskId) || isWithin(workspace, job.workspace) || isWithin(job.workspace, workspace))) {
         return true;
       }
     }
@@ -369,12 +458,25 @@ export class BuildRunner {
     job.status = "stopping";
     job.detail = reason;
     const pid = job.child?.pid;
-    if (pid) {
-      void killTree(pid);
-    } else {
-      job.child?.kill();
-    }
+    if (pid) void killTree(pid);
+    else this.finalize(job, "killed", null, reason);
     return "requested";
+  }
+
+  private finalize(job: InternalBuildJob, status: BuildJobView["status"], exitCode: number | null, detail?: string): void {
+    if (job.finishedAt !== undefined) return;
+    job.status = status;
+    job.exitCode = exitCode;
+    job.detail = detail ?? job.detail;
+    job.finishedAt = Date.now();
+    const log = job.logStream;
+    job.logStream = undefined;
+    try { log?.end(); } catch { log?.destroy(); }
+    job.child = undefined;
+    job.markDone();
+    const onSettled = job.onSettled;
+    job.onSettled = undefined;
+    try { onSettled?.({ status, exitCode }); } catch { /* 忽略外部状态回写异常 */ }
   }
 
   async run(request: BuildRunRequest): Promise<BuildRunOutcome> {
@@ -410,18 +512,25 @@ export class BuildRunner {
       }
     }
 
-    if (profile.trust === "host") {
-      try {
-        requireWritable(request.config, request.workspaceRoot);
-      } catch {
-        throw new BridgeError("BUILD_HOST_READONLY_DENIED", "trust: host 构建配方只允许在 read_write 可写工作区执行。");
-      }
-    }
-
     const workdir = assertFileAllowed(request.workdirBase, profile.workdir_rel || ".", request.config, true);
     if (!fs.statSync(workdir).isDirectory()) {
       throw new BridgeError("WORKDIR_INVALID", "构建工作目录必须是已存在的目录。");
     }
+    const realWorkdirBase = fs.realpathSync.native(request.workdirBase);
+    const policyWorkdir = normalizedPath(realWorkdirBase) === normalizedPath(request.workspaceRoot)
+      ? workdir
+      : path.resolve(request.workspaceRoot, path.relative(realWorkdirBase, workdir));
+
+    if (profile.trust === "host") {
+      try {
+        requireWritable(request.config, request.workspaceRoot);
+        requireWritable(request.config, policyWorkdir);
+      } catch {
+        throw new BridgeError("BUILD_HOST_READONLY_DENIED", "trust: host 构建配方只允许在 read_write 可写工作区及可写子目录执行。");
+      }
+    }
+
+    assertBuildOutputsSafe(request.workdirBase, request.workspaceRoot, profile.outputs, request.config, profile.trust === "host");
 
     const finalArgv = request.target ? [...stepArgv, request.target] : [...stepArgv];
     const foregroundMs = Math.max(0, Math.min(35_000, request.foregroundMs ?? settings.default_foreground_ms));
@@ -431,29 +540,47 @@ export class BuildRunner {
         throw new BridgeError("PWSH_DISABLED", "trust: sandbox 构建配方依赖受限 PowerShell 运行时，请启用对应档位 enable_pwsh 或将配方改为 trust: host。");
       }
       const cmdLine = `& ${finalArgv.map(escapePwshLiteral).join(" ")}`;
-      const text = await request.runSandboxCommand(cmdLine, `build:${request.profile}:${request.step}`, profile.workdir_rel || ".", Math.max(1000, Math.min(30_000, foregroundMs || 30_000)));
-      const exitMatch = /\[退出码：(-?\d+)\]/.exec(text);
-      const exitCode = exitMatch ? Number(exitMatch[1]) : 0;
+      const res = await request.runSandboxCommand(cmdLine, `build:${request.profile}:${request.step}`, profile.workdir_rel || ".", Math.max(1000, Math.min(30_000, foregroundMs || 30_000)));
+      const jobId = res.jobId.trim();
+      const warning = jobId && jobId !== "-" ? recordStarted(request, profile.outputs) : "";
+      if (res.detached) {
+        return {
+          detached: true,
+          jobId: res.jobId,
+          status: res.status,
+          exitCode: res.exitCode,
+          text: res.text + warning
+        };
+      }
+      const normalizedStatus: BuildJobView["status"] = res.status === "completed" || res.status === "failed" || res.status === "killed" ? res.status : "failed";
+      const summary = summarizeBuildOutput(res.text, {
+        workspaceRoot: workdir,
+        exitCode: res.exitCode,
+        elapsedMs: 0,
+        profile: request.profile,
+        step: request.step,
+        modifiedBuildFiles: request.modifiedBuildFiles
+      });
+      const statusSuffix = formatSandboxStatusSuffix(normalizedStatus, res.exitCode, res.detail);
       return {
-        detached: text.includes("后台任务 job_id:"),
-        jobId: /job_id:\s*(\S+)/.exec(text)?.[1] ?? "sandbox",
-        status: text.includes("后台任务 job_id:") ? "running" : (exitCode === 0 ? "completed" : "failed"),
-        exitCode,
-        text: text.includes("后台任务 job_id:") ? text : summarizeBuildOutput(text, {
-          workspaceRoot: workdir,
-          exitCode,
-          elapsedMs: 0,
-          profile: request.profile,
-          step: request.step,
-          modifiedBuildFiles: request.modifiedBuildFiles
-        })
+        detached: false,
+        jobId: res.jobId,
+        status: normalizedStatus,
+        exitCode: res.exitCode,
+        text: summary + statusSuffix + warning
       };
     }
 
-    const liveCount = [...this.jobs.values()].filter(job => job.status === "running" || job.status === "stopping").length;
-    if (liveCount >= settings.max_concurrent) {
-      throw new BridgeError("BUILD_BUSY", `当前已有 ${liveCount} 个构建任务运行中（上限 ${settings.max_concurrent}），请先用 dsh_job 等待或 dsh_job_kill 停止。`);
-    }
+    const checkCapacity = () => {
+      if (this.closing) throw new BridgeError("BRIDGE_CLOSING", "服务正在关闭，已拒绝新构建。");
+      const liveCount = [...this.jobs.values()].filter(job => job.status === "running" || job.status === "stopping").length;
+      if (liveCount >= settings.max_concurrent) {
+        throw new BridgeError("BUILD_BUSY", `当前已有 ${liveCount} 个构建任务运行中（上限 ${settings.max_concurrent}），请先用 dsh_job 等待或 dsh_job_kill 停止。`);
+      }
+    };
+    checkCapacity();
+    const childEnv = await this.resolveToolEnv(request.config, profile);
+    checkCapacity();
 
     const finishedJobs = [...this.jobs.values()]
       .filter(job => job.status !== "running" && job.status !== "stopping")
@@ -463,12 +590,8 @@ export class BuildRunner {
       this.jobs.delete(oldest.id);
     }
 
-    const childEnv = await this.resolveToolEnv(request.config, profile);
     const id = `build-${randomBytes(8).toString("hex")}`;
-    fs.mkdirSync(this.logDir, { recursive: true });
-    pruneOldLogs(this.logDir);
     const logPath = path.join(this.logDir, `${id}.log`);
-    const logStream = fs.createWriteStream(logPath, { flags: "wx", mode: 0o600, encoding: "utf8" });
 
     let markDone!: () => void;
     const done = new Promise<void>(resolve => { markDone = resolve; });
@@ -488,30 +611,19 @@ export class BuildRunner {
       chunks: [],
       ringBytes: 0,
       lossy: false,
-      logStream,
       done,
       markDone,
-      killRequested: false
+      killRequested: false,
+      onSettled: request.onSettled
     };
-    logStream.on("error", () => { job.logStream = undefined; });
-    this.jobs.set(id, job);
-
-    const [exe, ...args] = resolveSpawnArgv(finalArgv);
-    let settled = false;
-    const finalize = (status: BuildJobView["status"], exitCode: number | null, detail?: string) => {
-      if (settled) return;
-      settled = true;
-      job.status = status;
-      job.exitCode = exitCode;
-      job.detail = detail ?? job.detail;
-      job.finishedAt = Date.now();
-      try { job.logStream?.end(); } catch { /* 忽略关闭错误 */ }
-      job.child = undefined;
-      job.markDone();
-      try { request.onSettled?.({ status, exitCode }); } catch { /* 忽略外部状态回写异常 */ }
-    };
-
     try {
+      fs.mkdirSync(this.logDir, { recursive: true });
+      pruneOldLogs(this.logDir);
+      const logStream = fs.createWriteStream(logPath, { flags: "wx", mode: 0o600, encoding: "utf8" });
+      job.logStream = logStream;
+      logStream.on("error", () => { job.logStream = undefined; logStream.destroy(); });
+      this.jobs.set(id, job);
+      const [exe, ...args] = resolveSpawnArgv(finalArgv);
       const child = spawn(exe, args, {
         cwd: workdir,
         env: childEnv,
@@ -523,6 +635,7 @@ export class BuildRunner {
       child.stdout?.on("data", (buf: Buffer) => this.appendChunk(job, buf.toString("utf8")));
       child.stderr?.on("data", (buf: Buffer) => this.appendChunk(job, buf.toString("utf8")));
       child.on("error", err => {
+        if (job.finishedAt !== undefined) return;
         const code = (err as NodeJS.ErrnoException).code;
         const reason = code === "ENOENT"
           ? `未找到可执行文件 ${exe}`
@@ -530,15 +643,26 @@ export class BuildRunner {
             ? `Windows 无 Shell 模式不支持直接运行批处理脚本 ${exe}，请改用 .exe 或 node 脚本`
             : (code ?? "SPAWN_ERROR");
         this.appendChunk(job, `\n启动构建命令失败：${reason}\n`);
-        finalize("failed", null, code === "ENOENT" || code === "EINVAL" ? reason : "启动失败");
+        this.finalize(job, "failed", null, code === "ENOENT" || code === "EINVAL" ? reason : "启动失败");
       });
       child.on("close", (code, signal) => {
-        if (job.killRequested) finalize("killed", code, job.detail ?? "已被终止");
-        else finalize("completed", code, signal ? `signal: ${signal}` : `exit code: ${code ?? "null"}`);
+        if (job.killRequested) this.finalize(job, "killed", code, job.detail ?? "已被终止");
+        else this.finalize(job, "completed", code, signal ? `signal: ${signal}` : `exit code: ${code ?? "null"}`);
       });
+      const started = new Promise<void>(resolve => {
+        child.once("spawn", () => {
+          if (job.finishedAt === undefined) this.appendChunk(job, recordStarted(request, profile.outputs));
+          resolve();
+        });
+      });
+      // 即使请求立即转后台，也先等待启动结果，保证产物登记仍在调用方的任务锁内。
+      await Promise.race([started, job.done]);
     } catch {
+      const pid = job.child?.pid;
+      if (pid) void killTree(pid);
       this.appendChunk(job, "\n启动构建进程抛出异常。\n");
-      finalize("failed", null, "启动异常");
+      this.finalize(job, "failed", null, "启动异常");
+      if (!this.jobs.has(id)) throw new BridgeError("BUILD_START_FAILED", "无法打开构建日志，构建未启动。");
     }
 
     if (foregroundMs > 0) {

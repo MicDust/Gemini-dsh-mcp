@@ -194,7 +194,7 @@ export async function prepareInPlaceWrite(task: InPlaceTask, config: BridgeConfi
     saveManifest(task, manifest); settled = true;
   } };
 }
-export async function executeInPlaceDelete(task: InPlaceTask, config: BridgeConfig, filePath: string, recursive: boolean, checkJobs: () => void = () => {}): Promise<DeleteResult> {
+export async function executeInPlaceDelete(task: InPlaceTask, config: BridgeConfig, filePath: string, recursive: boolean, checkJobs: () => void = () => {}, beforeDeleteCheck: () => void = () => {}): Promise<DeleteResult> {
   const logical = path.resolve(task.workspace, filePath);
   if (normalizedPath(logical) === normalizedPath(task.workspace)) throw new BridgeError("DELETE_ROOT_FORBIDDEN", "禁止删除工作区或任务根目录本身。");
   assertDeletePath(task.workspace, logical, fs.lstatSync(task.workspace));
@@ -203,6 +203,7 @@ export async function executeInPlaceDelete(task: InPlaceTask, config: BridgeConf
   await assertRepoMatchesTask(task, nearest);
   // 从最后一次 Git 探测返回后不再让出执行权，确保预检、备份、删除及对账顺序连续。
   checkJobs();
+  beforeDeleteCheck();
   assertBackupBinding(task, config);
   const plan = prepareDelete(task, config, filePath, recursive), manifest = readManifest(task);
   const involved: BackupEntry[] = [], added: BackupEntry[] = [];

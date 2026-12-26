@@ -2,7 +2,7 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentHandle, BridgeConfig, DshContext, SandboxMode, TaskVerificationState } from "./types.js";
-import { assertFileAllowed, assertStoreRoot, buildSettings, isolationSettings, useWorktree, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
+import { assertFileAllowed, assertStoreRoot, isolationSettings, useWorktree, isForbiddenWorkspacePath, isWithin, normalizedPath, realPathAllowMissing, requireWorkspace, requireWritable, resolveContainedPath } from "./config_loader.js";
 import { atomicJson, BridgeError, KeyedQueue, paginate } from "./common.js";
 import { assertBackupBinding, finishInPlaceTask, initBackupStore, reconcilePending, reviewInPlaceTask } from "./in_place_backup.js";
 import { deletePlannedNodes, prepareDelete, type DeleteResult } from "./safe_delete.js";
@@ -22,6 +22,8 @@ export interface TaskBase {
   state: "active" | "kept" | "discarded";
   cleanupAction?: "keep" | "discard";
   verification?: TaskVerificationState;
+  editedFiles?: string[];
+  executedBuildOutputs?: string[];
 }
 export interface WorktreeTask extends TaskBase {
   mode: "worktree";
@@ -121,22 +123,73 @@ export class WorktreeManager {
   private readonly commandAgents = new Map<string, CommandAgentEntry>();
   private readonly poolLock = new KeyedQueue();
   private indexReady = true;
-  private extraLiveJobsCheck: (workspace: string) => boolean = () => false;
+  private extraLiveJobsCheck: (workspace: string, taskId?: string) => boolean = () => false;
   constructor(private readonly ctx: DshContext, private readonly indexPath: string, private readonly snapshots: SnapshotPort = new GitSnapshot()) {}
-  setExtraLiveJobsCheck(check: (workspace: string) => boolean): void {
+  setExtraLiveJobsCheck(check: (workspace: string, taskId?: string) => boolean): void {
     this.extraLiveJobsCheck = check;
   }
   setVerification(task: ActiveTask, state: TaskVerificationState): void {
     task.verification = state;
     this.persist();
   }
+  private normalizeTaskRelPath(value: string): string | undefined {
+    const posix = value.replace(/\\/g, "/");
+    const clean = path.posix.normalize(posix).replace(/\/+$/, "");
+    if (!clean || clean === "." || clean.startsWith("/") || posix.includes(":") || posix.includes("\0") || posix.split("/").includes("..")) {
+      return undefined;
+    }
+    return clean;
+  }
+  recordEditedFiles(task: ActiveTask, relPaths: readonly string[]): void {
+    if (!relPaths.length) return;
+    const compareKey = (item: string) => process.platform === "win32" ? item.toLowerCase() : item;
+    const current = new Map((task.editedFiles ?? []).map(item => [compareKey(item), item]));
+    let changed = false;
+    for (const raw of relPaths) {
+      const clean = this.normalizeTaskRelPath(raw);
+      if (!clean) throw new BridgeError("TASK_PATH_INVALID", `无法登记编辑文件，任务相对路径无效：${raw}`);
+      const key = compareKey(clean);
+      if (!current.has(key)) {
+        current.set(key, clean);
+        changed = true;
+      }
+    }
+    if (changed) {
+      task.editedFiles = [...current.values()];
+      this.persist();
+    }
+  }
+  recordBuildOutputs(task: ActiveTask, outputs: readonly string[]): void {
+    if (!outputs.length) return;
+    const compareKey = (item: string) => process.platform === "win32" ? item.toLowerCase() : item;
+    const current = new Map((task.executedBuildOutputs ?? []).map(item => [compareKey(item), item]));
+    let changed = false;
+    for (const raw of outputs) {
+      const clean = this.normalizeTaskRelPath(raw);
+      if (!clean) throw new BridgeError("TASK_PATH_INVALID", `无法登记构建输出，任务相对路径无效：${raw}`);
+      const key = compareKey(clean);
+      if (!current.has(key)) {
+        current.set(key, clean);
+        changed = true;
+      }
+    }
+    if (changed) {
+      task.executedBuildOutputs = [...current.values()];
+      this.persist();
+    }
+  }
   list(): TaskRecord[] { return [...this.tasks.values()].map(({ handle: _handle, handlePromise: _promise, notice: _notice, lastPersistedAt: _persisted, ...record }) => ({ ...record })); }
   reusable(root: string): (ActiveTask & InPlaceTask) | undefined {
     return [...this.tasks.values()].find((task): task is ActiveTask & InPlaceTask => task.state === "active" && task.mode === "in-place" && normalizedPath(task.workspace) === normalizedPath(root));
   }
-  hasLiveJobs(workspace: string): boolean {
-    if (this.extraLiveJobsCheck(workspace)) return true;
-    return this.activeJobSources().filter(source => isWithin(workspace, source.workspace) || isWithin(source.workspace, workspace)).some(source => this.ctx.jobs.list(source.handle.agent.id).some(job => job.status === "running" || job.status === "stopping"));
+  activeWorktreesFor(root: string): Array<ActiveTask & WorktreeTask> {
+    return [...this.tasks.values()].filter((task): task is ActiveTask & WorktreeTask => task.state === "active" && task.mode === "worktree" && normalizedPath(task.workspace) === normalizedPath(root));
+  }
+  hasLiveJobs(workspace: string, taskId?: string): boolean {
+    if (this.extraLiveJobsCheck(workspace, taskId)) return true;
+    return this.activeJobSources()
+      .filter(source => (taskId && source.taskId === taskId) || isWithin(workspace, source.workspace) || isWithin(source.workspace, workspace))
+      .some(source => this.ctx.jobs.list(source.handle.agent.id).some(job => job.status === "running" || job.status === "stopping"));
   }
   touch(task: ActiveTask, now = Date.now()): void {
     task.lastActiveAt = now;
@@ -204,6 +257,12 @@ export class WorktreeManager {
         if (!v || typeof v !== "object" || !["unverified", "verified", "failed"].includes(String(v.status)) || !Number.isFinite(v.updatedAt) || (v.profile !== undefined && typeof v.profile !== "string") || (v.step !== undefined && typeof v.step !== "string") || (v.summary !== undefined && typeof v.summary !== "string")) {
           throw new BridgeError("TASK_INDEX_INVALID", "任务索引中的验证状态格式无效。");
         }
+      }
+      if (record.editedFiles !== undefined && (!Array.isArray(record.editedFiles) || record.editedFiles.some(item => typeof item !== "string" || !this.normalizeTaskRelPath(item)))) {
+        throw new BridgeError("TASK_INDEX_INVALID", "任务索引中的 editedFiles 格式无效。");
+      }
+      if (record.executedBuildOutputs !== undefined && (!Array.isArray(record.executedBuildOutputs) || record.executedBuildOutputs.some(item => typeof item !== "string" || !this.normalizeTaskRelPath(item)))) {
+        throw new BridgeError("TASK_INDEX_INVALID", "任务索引中的 executedBuildOutputs 格式无效。");
       }
       if (record.mode === "in-place") this.validateSnapshotRecord(record, config);
       if (record.mode === "worktree" && !/^[a-f0-9]{40,64}$/.test(record.initialCommit ?? "")) throw new BridgeError("TASK_INDEX_INVALID", "任务索引缺少有效初始提交。");
@@ -375,26 +434,42 @@ export class WorktreeManager {
   async finishTask(config: BridgeConfig, taskId: string, action: "keep" | "discard", commitMessage?: string): Promise<string> {
     const task = this.get(taskId, config);
     if (task.cleanupAction && task.cleanupAction !== action) throw new BridgeError("TASK_FINISHING", "收尾已开始，请重试原来的 action，避免误删已验收的快照。");
+    if (!task.cleanupAction && this.hasLiveJobs(task.workspace, task.id)) {
+      throw new BridgeError("JOBS_RUNNING", "当前工作区或任务仍存在运行中/停止中的后台命令或构建，已拒绝收尾；请先等待完成或通过 dsh_job_kill 停止。");
+    }
     if (task.mode === "in-place") {
       const verificationNote = task.verification ? `\n验证状态：${task.verification.status}${task.verification.profile ? `（${task.verification.profile}:${task.verification.step ?? "build"}）` : ""}` : "";
       const out = await finishInPlaceTask(task, config, action, () => this.persist(), () => this.disposeHandle(task), commitMessage, () => this.releaseSnapshot(task));
       return action === "keep" ? out + verificationNote : out;
     }
     let committed = action === "keep" && Boolean(task.snapshotCommit);
+    const excludedOutputs: string[] = [];
     if (action === "keep" && !task.cleanupAction) {
       const currentCommit = (await runSafeHostGit(task, ["rev-parse", "HEAD"])).trim();
       if (currentCommit !== task.initialCommit) { task.snapshotCommit = currentCommit; committed = true; }
       await this.safeChanges(task, config);
       await runSafeHostGit(task, ["add", "-A", "--", "."]);
-      // Worktree keep 自动排除未在初始提交跟踪的构建产物目录（如 build/），避免污染快照分支。
-      const buildOutputs = [...new Set(Object.values(buildSettings(config).profiles).flatMap(profile => profile.outputs))];
-      for (const outDir of buildOutputs) {
-        const cleanOut = outDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-        if (!cleanOut || cleanOut === "." || cleanOut.split("/").includes("..")) continue;
+      // 仅排除本任务实际执行过的构建配方所声明、且初始提交未跟踪、且未经 dsh_edit 写入的产物文件。
+      const compareKey = (item: string) => process.platform === "win32" ? item.toLowerCase() : item;
+      const editedSet = new Set((task.editedFiles ?? []).map(item => compareKey(this.normalizeTaskRelPath(item) ?? item)));
+      const buildOutputs = [...new Set((task.executedBuildOutputs ?? []).map(item => this.normalizeTaskRelPath(item)).filter((item): item is string => Boolean(item)))];
+      for (const cleanOut of buildOutputs) {
         const trackedBefore = await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "ls-tree", "--name-only", task.initialCommit, "--", cleanOut], task.worktreeDir);
-        if (trackedBefore.exitCode === 0 && trackedBefore.stdout.trim() === "") {
-          await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "--work-tree", task.worktreeDir, "reset", "-q", "HEAD", "--", cleanOut], task.worktreeDir);
+        if (trackedBefore.exitCode !== 0) {
+          throw new BridgeError("GIT_FAILED", `检查初始提交构建目录失败（${cleanOut}），已保留 Worktree 以便人工核对。`);
         }
+        if (trackedBefore.stdout.trim() !== "") continue;
+        const stagedInOut = await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "--work-tree", task.worktreeDir, "diff", "--cached", "--name-only", "-z", "--", cleanOut], task.worktreeDir);
+        if (stagedInOut.exitCode !== 0) {
+          throw new BridgeError("GIT_FAILED", `读取已暂存构建产物列表失败（${cleanOut}），已保留 Worktree 以便人工核对。`);
+        }
+        const toReset = stagedInOut.stdout.split("\0").filter(Boolean).filter(file => !editedSet.has(compareKey(file)));
+        if (!toReset.length) continue;
+        const reset = await gitExecRaw(["--git-dir", task.realWorktreeGitDir, "--work-tree", task.worktreeDir, "reset", "-q", "HEAD", "--", ...toReset], task.worktreeDir);
+        if (reset.exitCode !== 0) {
+          throw new BridgeError("GIT_FAILED", `取消暂存构建产物失败（${cleanOut}），已保留 Worktree 以便人工核对。`);
+        }
+        excludedOutputs.push(...toReset);
       }
       const staged = await runSafeHostGit(task, ["diff", "--cached", "--name-only", "-z"]);
       if (staged) {
@@ -417,7 +492,10 @@ export class WorktreeManager {
     if (!committed && (await gitExec(["--git-dir", task.mainGitCommonDir, "branch", "--list", task.branch])).trim()) await gitExec(["--git-dir", task.mainGitCommonDir, "branch", "-D", task.branch]);
     task.state = action === "keep" && committed ? "kept" : "discarded";
     this.persist();
-    return committed ? `已提交快照并清理隔离目录；保留分支 ${task.branch}。主工作区未合并。\n本机查看：git log ${task.branch}\n本机比较：git diff HEAD...${task.branch}\n确认后自行合并：git merge ${task.branch}` : action === "keep" ? "任务没有文件改动，已清理空 Worktree 与空分支。" : "已释放 Agent、取消关联后台任务并清理隔离目录与分支。";
+    const excludeNote = excludedOutputs.length
+      ? `\n已排除构建产物 ${excludedOutputs.length} 个：${excludedOutputs.slice(0, 10).join("、")}${excludedOutputs.length > 10 ? " 等" : ""}`
+      : "";
+    return committed ? `已提交快照并清理隔离目录；保留分支 ${task.branch}。主工作区未合并。${excludeNote}\n本机查看：git log ${task.branch}\n本机比较：git diff HEAD...${task.branch}\n确认后自行合并：git merge ${task.branch}` : action === "keep" ? `任务没有文件改动，已清理空 Worktree 与空分支。${excludeNote}` : "已释放 Agent、取消关联后台任务并清理隔离目录与分支。";
   }
   private async releaseSnapshot(task: InPlaceTask): Promise<void> {
     if (!task.snap) return;

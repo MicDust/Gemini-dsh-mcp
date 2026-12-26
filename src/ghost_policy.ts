@@ -31,7 +31,7 @@ export interface GhostCall {
 }
 export interface GhostToolMetadata {
   readonly name: string;
-  readonly annotations?: { readonly readOnlyHint?: boolean };
+  readonly annotations?: { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean };
   readonly inputSchema?: Readonly<Record<string, unknown>>;
 }
 export interface GhostResult {

@@ -480,8 +480,13 @@ export class ConfigLoader {
         }
         for (const out of profile.outputs) {
           const outNorm = out.replace(/\\/g, "/");
-          if (path.isAbsolute(out) || outNorm.split("/").includes("..") || outNorm.includes(":") || outNorm === ".") {
+          if (path.isAbsolute(out) || outNorm.split("/").includes("..") || outNorm.includes(":") || outNorm === "." || outNorm.replace(/\/+$/, "") === "") {
             throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 的 outputs 项（${out}）必须为工作区内安全的相对子目录。`);
+          }
+          try {
+            validateSegments(out);
+          } catch {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `构建配方 ${profileName} 的 outputs 项（${out}）包含非法路径段或设备名。`);
           }
         }
         for (const key of Object.keys(profile.env)) {
@@ -578,6 +583,14 @@ export class ConfigLoader {
           } else if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
             throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 仅支持 http/https 协议。`);
           }
+        }
+        if (srv.allow_write.includes("*")) {
+          throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 的 allow_write 不允许使用通配符 *，请逐个列出可写工具。`);
+        }
+        const readSet = new Set(srv.allow_read.filter(item => item !== "*"));
+        const overlapped = srv.allow_write.find(item => readSet.has(item));
+        if (overlapped) {
+          throw new BridgeError("MCP_CONFIG_INVALID", `外部 MCP 服务 ${serverName} 的 allow_read 与 allow_write 不允许包含同名工具：${overlapped}。`);
         }
         validatedServers[serverName] = Object.freeze({
           enabled: srv.enabled,

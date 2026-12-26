@@ -1,5 +1,6 @@
 ﻿import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import type { BridgeConfig } from "./types.js";
 import { assertFileAllowed, normalizedPath, requireWritable } from "./config_loader.js";
 import { assertSafeInPlaceTarget } from "./in_place_backup.js";
@@ -19,23 +20,80 @@ export type PatchOperation =
   | { kind: "delete"; path: string; lineNumber: number }
   | { kind: "update"; path: string; lineNumber: number; moveTo?: string; hunks: PatchHunk[] };
 
+export interface FileSnapshotGuard {
+  readonly existed: boolean;
+  readonly sha256: string | null;
+  readonly size: number | null;
+}
+
 export interface PlannedPatchWrite {
   readonly kind: "write";
   readonly sourcePath: string;
   readonly targetPath: string;
-  readonly movedFrom?: string;
   readonly content: string;
   readonly existed: boolean;
   readonly beforeLines: number;
   readonly afterLines: number;
+  readonly expectedTarget: FileSnapshotGuard;
+}
+
+export interface PlannedPatchMove {
+  readonly kind: "move";
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly content: string;
+  readonly existed: boolean;
+  readonly beforeLines: number;
+  readonly afterLines: number;
+  readonly expectedSource: FileSnapshotGuard;
+  readonly expectedTarget: FileSnapshotGuard;
 }
 
 export interface PlannedPatchDelete {
   readonly kind: "delete";
   readonly targetPath: string;
+  readonly expectedTarget: FileSnapshotGuard;
 }
 
-export type PlannedPatchAction = PlannedPatchWrite | PlannedPatchDelete;
+export type PlannedPatchAction = PlannedPatchWrite | PlannedPatchMove | PlannedPatchDelete;
+
+const MISSING_SNAPSHOT: FileSnapshotGuard = Object.freeze({ existed: false, sha256: null, size: null });
+
+export function sha256Bytes(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function captureFileSnapshot(physicalPath: string): FileSnapshotGuard {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(physicalPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return MISSING_SNAPSHOT;
+    throw error;
+  }
+  if (!stat.isFile()) {
+    throw new BridgeError("PATCH_CONFLICT", "目标路径已不再是普通文件，已拒绝补丁写入。");
+  }
+  const digest = createHash("sha256");
+  const buffer = Buffer.alloc(64 * 1024);
+  const fd = fs.openSync(physicalPath, "r");
+  try {
+    let count: number;
+    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      digest.update(buffer.subarray(0, count));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { existed: true, sha256: digest.digest("hex"), size: stat.size };
+}
+
+export function assertFileSnapshotUnchanged(physicalPath: string, expected: FileSnapshotGuard, relPath: string): void {
+  const actual = captureFileSnapshot(physicalPath);
+  if (actual.existed !== expected.existed || actual.size !== expected.size || actual.sha256 !== expected.sha256) {
+    throw new BridgeError("PATCH_CONFLICT", `补丁预检后文件已被外部修改（${relPath}），已拒绝覆盖；请先用 dsh_inspect 重新读取最新内容后再提交补丁。`);
+  }
+}
 
 const BEGIN = "*** Begin Patch";
 const END = "*** End Patch";
@@ -308,10 +366,11 @@ export function preflightPatch(
     if (op.kind === "add") {
       const targetPhysical = validatePath(op.path, true);
       const targetKey = normalizedPath(targetPhysical);
+      const existsNow = fs.existsSync(targetPhysical);
       if (touchedTargets.has(targetKey)) {
         throw new BridgeError("PATCH_PREFLIGHT_FAILED", `补丁中目标路径重复：${op.path}`);
       }
-      if (fs.existsSync(targetPhysical) && !deletedSources.has(targetKey)) {
+      if (existsNow && !deletedSources.has(targetKey)) {
         throw new BridgeError("PATCH_PREFLIGHT_FAILED", `Add File 目标已存在：${op.path}（如需修改请改用 '*** Update File:'）`);
       }
       touchedTargets.add(targetKey);
@@ -320,9 +379,10 @@ export function preflightPatch(
         sourcePath: op.path,
         targetPath: op.path,
         content: op.content,
-        existed: fs.existsSync(targetPhysical),
+        existed: existsNow && !deletedSources.has(targetKey),
         beforeLines: 0,
-        afterLines: countLines(op.content)
+        afterLines: countLines(op.content),
+        expectedTarget: MISSING_SNAPSHOT
       });
       continue;
     }
@@ -342,7 +402,7 @@ export function preflightPatch(
         throw new BridgeError("PATCH_PREFLIGHT_FAILED", `补丁中删除路径冲突或重复：${op.path}`);
       }
       deletedSources.add(key);
-      actions.push({ kind: "delete", targetPath: op.path });
+      actions.push({ kind: "delete", targetPath: op.path, expectedTarget: captureFileSnapshot(physical) });
       continue;
     }
 
@@ -355,6 +415,7 @@ export function preflightPatch(
     if (bytes.subarray(0, Math.min(bytes.length, 8192)).includes(0)) {
       throw new BridgeError("PATCH_PREFLIGHT_FAILED", `目标文件为二进制文件，不支持文本补丁：${op.path}`);
     }
+    const sourceSnapshot: FileSnapshotGuard = { existed: true, sha256: sha256Bytes(bytes), size: bytes.length };
     const format = detectFormat(bytes);
     const applied = applyHunksLf(format.textLf, op.hunks);
     if (!applied.ok) {
@@ -373,7 +434,12 @@ export function preflightPatch(
       throw new BridgeError("PATCH_PREFLIGHT_FAILED", `补丁中目标路径重复：${destRel}`);
     }
     if (op.moveTo && destKey !== srcKey) {
-      if (fs.existsSync(destPhysical) && !deletedSources.has(destKey)) {
+      assertDeletePath(targetRoot, path.resolve(targetRoot, op.path), fs.lstatSync(targetRoot));
+      if (normalizedPath(srcPhysical) === normalizedPath(targetRoot)) {
+        throw new BridgeError("DELETE_ROOT_FORBIDDEN", "禁止移动并删除工作区或任务根目录本身。");
+      }
+      const destExistsNow = fs.existsSync(destPhysical);
+      if (destExistsNow && !deletedSources.has(destKey)) {
         throw new BridgeError("PATCH_PREFLIGHT_FAILED", `Move to 目标已存在：${destRel}`);
       }
       if (deletedSources.has(srcKey)) {
@@ -382,16 +448,16 @@ export function preflightPatch(
       deletedSources.add(srcKey);
       touchedTargets.add(destKey);
       actions.push({
-        kind: "write",
+        kind: "move",
         sourcePath: op.path,
         targetPath: destRel,
-        movedFrom: op.path,
         content: finalContent,
-        existed: fs.existsSync(destPhysical),
+        existed: destExistsNow && !deletedSources.has(destKey),
         beforeLines: countLines(format.textLf),
-        afterLines: countLines(applied.afterLf)
+        afterLines: countLines(applied.afterLf),
+        expectedSource: sourceSnapshot,
+        expectedTarget: MISSING_SNAPSHOT
       });
-      actions.push({ kind: "delete", targetPath: op.path });
     } else {
       touchedTargets.add(destKey);
       actions.push({
@@ -401,7 +467,8 @@ export function preflightPatch(
         content: finalContent,
         existed: true,
         beforeLines: countLines(format.textLf),
-        afterLines: countLines(applied.afterLf)
+        afterLines: countLines(applied.afterLf),
+        expectedTarget: sourceSnapshot
       });
     }
   }
