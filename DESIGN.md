@@ -87,7 +87,7 @@ server:
   port: 8787
   public_base_url: ""      # 开启 Tailscale Funnel 后填入 https://xxx.ts.net
 
-# 两档目录必须已存在；各档独立配置 enable_pwsh 与 paths（空档可写 []、null 或省略）
+# 各档独立配置 enable_pwsh 与 paths（空档可写 []、null 或省略）；不存在的失效目录会自动跳过并告警，不阻断服务启动
 allowed_workspaces:
   read_write:
     # 注意：开启后允许命令执行；Windows WRITE_RESTRICTED 仅限制写入，不限制读取当前账户其他文件与联网。
@@ -103,7 +103,7 @@ allowed_workspaces:
       - "C:/Documents"
       - "C:/Projects/YourRepo/reference"
 
-# 可选：未指定 workspace 时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（须已存在、非禁入且位于白名单内）
+# 可选：未指定 workspace 时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（非禁入且位于白名单内；若指向白名单内已失效目录则自动降级为未设置并告警）
 default_workspace: "C:/Projects/PlainFolder"
 
 security:
@@ -128,7 +128,7 @@ isolation:
   worktree_root: "%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"
   branch_prefix: "task/gemini-"
   git_mode: "in_place"                 # 或 worktree，旧配置缺省为原地
-  worktree_workspaces: []               # 必须存在、非禁入且位于可写白名单内
+  worktree_workspaces: []               # 非禁入且位于可写白名单内；不存在的失效目录自动跳过并告警
   implicit_task_ttl_hours: 48            # >0 且 ≤8760
   max_backup_total_mb: 256               # 整数 1～65536，建议 ≥64
   max_git_snapshots_per_repo: 10         # 整数 1～100
@@ -156,7 +156,7 @@ ghost:
   max_image_kb: 1536
 ```
 
-`BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。可选 `default_workspace` 留空或省略表示未配置，配置时须为已存在、非禁入且位于 `allowed_workspaces` 内的物理目录，由 `resolveWorkspace` 统一回落（显式空白串或运行期目录失效报 `WORKSPACE_INVALID`，未配置且省略报 `ARGUMENT_REQUIRED`，排队期间热切换默认工作区报 `CONFIG_CHANGED_RETRY` 防止无锁并发写，成功与失败路径均在审计日志记录 `used_default_workspace` 与 `resolved_workspace`），且不影响 `dsh_skill` / `dsh_history` 的原有缺省语义。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
+`BridgeConfig.allowed_workspaces` 保存真实路径去重后的并集，历史读取继续复用；`writable_workspaces` 和 `readonly_workspaces` 分别保存显式条目；不存在的失效目录（含未挂载盘符）在通过逻辑与物理禁入校验后自动跳过、记入 `missing_workspaces` 并在 `workspace_list` 中提示（若缺失的只读条目落在有效可写目录内，仍保留在 `readonly_workspaces` 维持最长匹配只读防线；硬性禁入目录与已存在普通文件仍严格拒绝）。权限按最长匹配决定，等长只读优先；同一物理目录双档重复时告警并从可写档移除。旧字符串数组兼容但全部降级只读并告警。可选 `default_workspace` 留空或省略表示未配置，配置时须非禁入且位于 `allowed_workspaces` 内（若指向白名单中已失效的目录则自动降级为未设置并告警，指向白名单外的不存在目录仍报 `DEFAULT_WORKSPACE_INVALID`），由 `resolveWorkspace` 统一回落（显式空白串或运行期目录失效报 `WORKSPACE_INVALID`，未配置且省略报 `ARGUMENT_REQUIRED`，排队期间热切换默认工作区报 `CONFIG_CHANGED_RETRY` 防止无锁并发写，成功与失败路径均在审计日志记录 `used_default_workspace` 与 `resolved_workspace`），且不影响 `dsh_skill` / `dsh_history` 的原有缺省语义。`lastError()` 在解析失败后持续保留错误，失败签名不反复刷日志，也不作为成功缓存；修复成功清空错误。`dsh_edit` 和 `dsh_pwsh` 在任何资源创建前返回 `CONFIG_STALE_WRITE_BLOCKED`，读工具沿用旧快照。
 
 ### 4.1.1 私有快照、任务恢复与自动回收
 

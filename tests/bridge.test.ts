@@ -4434,6 +4434,114 @@ test("RM07 合并并发清单刷新并丢弃收到变更通知前的结果", asy
   assert.equal(writeChecks, 2, "发送前必须再次检查写权限");
   assert.equal(toolCalls, 0);
 });
+
+test("配置包含已失效或未挂载盘符工作区时自动跳过告警且不阻断启动，同时守住安全与嵌套只读边界", async t => {
+  const directory = temporary(t), base = configFor(directory);
+  const validRw = base.allowed_workspaces[0];
+  const validRo = path.join(directory, "valid-ro");
+  fs.mkdirSync(validRo, { recursive: true });
+  const missingRo = path.join(directory, "deleted-ro-project");
+  const missingRw = path.join(directory, "deleted-rw-project");
+  const missingNestedRo = path.join(validRw, "protected-missing-ro");
+  const missingDrive = "ZYXWVUTSRQPONMLKJIHGFEDCBA".split("").find(letter => !fs.existsSync(`${letter}:\\`));
+  const unmountedPath = missingDrive ? `${missingDrive}:/OfflineDisk/Project` : path.join(directory, "offline-fallback");
+  const envFile = path.join(base.projectRoot, ".env");
+  fs.writeFileSync(envFile, `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=离线测试\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`);
+
+  const writeCfg = (extra: string) => {
+    const skills = base.skills ?? { user_dir: path.join(directory, "test-skills") };
+    fs.writeFileSync(base.configPath, `\uFEFFserver: ${JSON.stringify(base.server)}\n${extra}\nsecurity:\n  blocked_file_patterns: []\n  history_scope: allowed_only\noauth: ${JSON.stringify(base.oauth)}\nskills: ${JSON.stringify(skills)}\n`);
+  };
+
+  // 1) 失效目录同时存在于 allowed_workspaces、default_workspace、worktree_workspaces、build.workspace_profiles 时均自动容错。
+  writeCfg([
+    "allowed_workspaces:",
+    "  read_write:",
+    "    enable_pwsh: false",
+    `    paths: [${JSON.stringify(validRw)}, ${JSON.stringify(missingRw)}, ${JSON.stringify(unmountedPath)}]`,
+    "  read_only:",
+    "    enable_pwsh: false",
+    `    paths: [${JSON.stringify(validRo)}, ${JSON.stringify(missingRo)}, ${JSON.stringify(missingNestedRo)}]`,
+    `default_workspace: ${JSON.stringify(missingRw)}`,
+    `isolation: ${JSON.stringify({ ...base.isolation, worktree_workspaces: [missingRw] })}`,
+    `build: ${JSON.stringify({
+      enabled: true,
+      profiles: { "check-demo": { trust: "host", steps: { test: ["node", "-v"] } } },
+      workspace_profiles: { [validRw]: ["check-demo"], [missingRw]: ["check-demo"] }
+    })}`
+  ].join("\n"));
+
+  const warnings: string[] = [];
+  const loader = new ConfigLoader(base.projectRoot, message => warnings.push(message));
+  const snap = loader.getConfigSnapshot();
+  assert.equal(loader.lastError(), undefined);
+  assert.equal(snap.default_workspace, undefined, "指向失效白名单的 default_workspace 应自动降级为未设置");
+  assert.deepEqual(snap.writable_workspaces, [fs.realpathSync.native(validRw)]);
+  assert.equal(snap.allowed_workspaces.length, 2);
+  assert.ok(snap.missing_workspaces && snap.missing_workspaces.length >= 3);
+  assert.ok(snap.missing_workspaces.some(item => item.tier === "read_only" && item.path.endsWith("deleted-ro-project")));
+  assert.ok(snap.missing_workspaces.some(item => item.tier === "read_write" && item.path.endsWith("deleted-rw-project")));
+  assert.ok(snap.missing_workspaces.some(item => item.tier === "read_only" && item.path.endsWith("protected-missing-ro")));
+  assert.match(warnings.join("\n"), /已自动跳过不存在的工作区目录/);
+  assert.match(warnings.join("\n"), /default_workspace/);
+  assert.match(warnings.join("\n"), /worktree_workspaces/);
+  assert.match(warnings.join("\n"), /build\.workspace_profiles/);
+
+  // 2) workspace_list 正常返回有效目录并附带 missing_workspaces 提示；嵌套缺失只读子目录仍阻止写入。
+  const api = services(snap, () => loader.lastError());
+  const listPayload = JSON.parse(textOf(await api.bridge.call("workspace_list", {}))) as {
+    workspaces: Array<{ workspace: string }>;
+    missing_workspaces?: Array<{ path: string; tier: string }>;
+    missing_workspaces_warning?: string;
+    config_warning?: string;
+  };
+  assert.equal(listPayload.config_warning, undefined);
+  assert.equal(listPayload.workspaces.length, 2);
+  assert.ok(listPayload.missing_workspaces && listPayload.missing_workspaces.length >= 3);
+  assert.match(listPayload.missing_workspaces_warning ?? "", /已自动跳过/);
+  assert.equal(workspaceAccess(snap, path.join(missingNestedRo, "evil.txt")), "read-only");
+  assert.match(
+    textOf(await api.bridge.call("dsh_edit", { workspace: validRw, ops: [{ kind: "write", file_path: "protected-missing-ro/evil.txt", content: "禁止绕过只读" }] })),
+    /WORKSPACE_READ_ONLY/
+  );
+  await api.bridge.dispose();
+
+  // 3) 全部白名单均失效时仍可正常启动，不抛异常。
+  writeCfg([
+    "allowed_workspaces:",
+    "  read_write:",
+    "    enable_pwsh: false",
+    `    paths: [${JSON.stringify(missingRw)}]`,
+    "  read_only:",
+    "    enable_pwsh: false",
+    `    paths: [${JSON.stringify(missingRo)}]`,
+    `isolation: ${JSON.stringify(base.isolation)}`
+  ].join("\n"));
+  const allMissingSnap = new ConfigLoader(base.projectRoot, () => undefined).getConfigSnapshot();
+  assert.deepEqual(allMissingSnap.allowed_workspaces, []);
+  assert.equal(allMissingSnap.missing_workspaces?.length, 2);
+
+  // 4) 安全红线不变：禁入目录下的不存在路径、未挂载盘符根目录、以及普通文件仍须严格拒绝。
+  const plainFile = path.join(directory, "not-a-dir.txt");
+  fs.writeFileSync(plainFile, "普通文件");
+  const forbiddenMissingCases: Array<[string, string]> = [
+    [path.join(process.env.USERPROFILE || os.homedir(), ".ssh", "nonexistent-sub"), "WORKSPACE_FORBIDDEN"],
+    [path.join(base.projectRoot, "nonexistent-sub"), "WORKSPACE_FORBIDDEN"],
+    [plainFile, "WORKSPACE_INVALID"]
+  ];
+  if (missingDrive) forbiddenMissingCases.push([`${missingDrive}:/`, "WORKSPACE_FORBIDDEN"]);
+  for (const [candidate, expectedCode] of forbiddenMissingCases) {
+    writeCfg([
+      "allowed_workspaces:",
+      "  read_only:",
+      "    enable_pwsh: false",
+      `    paths: [${JSON.stringify(candidate)}]`,
+      `isolation: ${JSON.stringify(base.isolation)}`
+    ].join("\n"));
+    assert.throws(() => new ConfigLoader(base.projectRoot, () => undefined).getConfigSnapshot(), { code: expectedCode });
+  }
+});
+
 test("dsh_git 受控暂存提交、敏感文件与本地恶意配置拦截、快进拉取与防强推推送", async t => {
   const directory = temporary(t);
   const base = configFor(directory);
@@ -4638,4 +4746,3 @@ test("read_write.sandbox 支持 full_access 完全权限模式，read_only 档�
   assert.ok(!roOut.isError, textOf(roOut));
   assert.deepEqual(api.mock.modes, ["read-only"]);
 });
-

@@ -1,6 +1,10 @@
 ﻿export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type PwshSandboxPolicy = "restricted" | "full_access";
 export type WorkspaceAccess = "read-only" | "read-write";
+export interface MissingWorkspaceEntry {
+  readonly path: string;
+  readonly tier: "read_write" | "read_only";
+}
 export interface PwshAccess {
   readonly read_write: boolean;
   readonly read_only: boolean;
@@ -176,6 +180,7 @@ export interface BridgeConfig {
   readonly allowed_workspaces: readonly string[];
   readonly writable_workspaces: readonly string[];
   readonly readonly_workspaces?: readonly string[];
+  readonly missing_workspaces?: readonly MissingWorkspaceEntry[];
   readonly default_workspace?: string;
   readonly pwsh_access?: PwshAccess;
   readonly pwsh_rw_sandbox?: PwshSandboxPolicy;

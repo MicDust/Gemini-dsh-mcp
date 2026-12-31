@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, BuildProfileConfig, BuildSettings, BuildStepName, GhostSettings, GitSettings, IsolationSettings, McpGatewaySettings, McpServerConfig, PwshAccess, PwshSandboxPolicy, SkillSettings, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, BuildProfileConfig, BuildSettings, BuildStepName, GhostSettings, GitSettings, IsolationSettings, McpGatewaySettings, McpServerConfig, MissingWorkspaceEntry, PwshAccess, PwshSandboxPolicy, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, validateRedirectPattern } from "../scripts/oauth_core.mjs";
 
@@ -266,12 +266,97 @@ export function resolveContainedPath(rootDir: string, targetPath: string, option
   if (!isWithin(root, physical)) throw new BridgeError("PATH_ESCAPE", "软链接或目录联接指向工作区外部，已拒绝。");
   return physical;
 }
+function restrictedWorkspacePaths(projectRoot: string, env: NodeJS.ProcessEnv, allowManagedWorktree: boolean): string[] {
+  const home = env.USERPROFILE ?? os.homedir();
+  return [
+    projectRoot,
+    path.join(home, ".dsh"),
+    path.join(home, ".ssh"),
+    path.join(home, ".claude"),
+    path.join(home, ".codex"),
+    path.join(home, ".gemini"),
+    env.APPDATA,
+    env.SystemRoot ?? env.SYSTEMROOT,
+    env.ProgramFiles,
+    env["ProgramFiles(x86)"],
+    !allowManagedWorktree && env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "gemini-dsh-bridge")
+  ].filter((item): item is string => typeof item === "string" && Boolean(item));
+}
+function tryRealPathAllowMissing(value: string): string | undefined {
+  try { return realPathAllowMissing(value); } catch { return undefined; }
+}
+function isMissingPathError(error: unknown, targetPath: string): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code === "ENOENT" || code === "ENOTDIR") return true;
+  if (process.platform === "win32" && code === "UNKNOWN") {
+    const driveRoot = path.parse(targetPath).root;
+    if (driveRoot && !fs.existsSync(driveRoot)) return true;
+  }
+  return false;
+}
+// 不依赖目标盘符存在的逻辑禁入检查：用于区分未挂载盘符上的失效项目与硬性禁入目录。
+function isLogicallyForbiddenWorkspacePath(value: string, projectRoot = PROJECT_ROOT, env: NodeJS.ProcessEnv = process.env, allowManagedWorktree = false): boolean {
+  try {
+    if (/^[A-Za-z]:[\\/]?$/.test(value)) return true;
+    const logical = path.resolve(value);
+    validateSegments(logical);
+    const home = env.USERPROFILE ?? os.homedir();
+    const homePhysical = tryRealPathAllowMissing(home);
+    if (normalizedPath(logical) === normalizedPath(path.parse(logical).root)
+      || normalizedPath(logical) === normalizedPath(home)
+      || (homePhysical && normalizedPath(logical) === normalizedPath(homePhysical))) return true;
+    const restricted = restrictedWorkspacePaths(projectRoot, env, allowManagedWorktree);
+    return restricted.some(item => {
+      if (isWithin(item, logical)) return true;
+      const realItem = tryRealPathAllowMissing(item);
+      return Boolean(realItem && isWithin(realItem, logical));
+    });
+  } catch { return true; }
+}
+type ResolvedWorkspaceEntry =
+  | { readonly exists: true; readonly physical: string }
+  | { readonly exists: false; readonly logical: string };
+function resolveWorkspaceEntry(rawPath: string, projectRoot: string, env: NodeJS.ProcessEnv = process.env): ResolvedWorkspaceEntry {
+  const expanded = expandPath(rawPath, env);
+  if (isLogicallyForbiddenWorkspacePath(expanded, projectRoot, env)) {
+    throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
+  }
+  try {
+    const stat = fs.statSync(expanded);
+    if (!stat.isDirectory()) throw new BridgeError("WORKSPACE_INVALID", "白名单条目必须为存在的目录。");
+    if (isForbiddenWorkspacePath(expanded, projectRoot, env)) {
+      throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
+    }
+    const physical = fs.realpathSync.native(expanded);
+    if (isForbiddenWorkspacePath(physical, projectRoot, env)) {
+      throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
+    }
+    return { exists: true, physical };
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    if (isMissingPathError(error, expanded)) {
+      // 若盘符存在且路径经过指向禁入区的软链接，仍须拦截。
+      let logical = expanded;
+      try {
+        const resolved = realPathAllowMissing(expanded);
+        if (isForbiddenWorkspacePath(resolved, projectRoot, env)) {
+          throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
+        }
+        logical = resolved;
+      } catch (inner) {
+        if (inner instanceof BridgeError) throw inner;
+      }
+      return { exists: false, logical };
+    }
+    throw error;
+  }
+}
 export function isForbiddenWorkspacePath(value: string, projectRoot = PROJECT_ROOT, env: NodeJS.ProcessEnv = process.env, allowManagedWorktree = false): boolean {
   try {
     if (/^[A-Za-z]:[\\/]?$/.test(value)) return true;
     const logical = path.resolve(value), physical = realPathAllowMissing(logical);
     const home = env.USERPROFILE ?? os.homedir();
-    const restricted = [projectRoot, path.join(home, ".dsh"), path.join(home, ".ssh"), path.join(home, ".claude"), path.join(home, ".codex"), path.join(home, ".gemini"), env.APPDATA, env.SystemRoot ?? env.SYSTEMROOT, env.ProgramFiles, env["ProgramFiles(x86)"], !allowManagedWorktree && env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "gemini-dsh-bridge")].filter((item): item is string => typeof item === "string" && Boolean(item));
+    const restricted = restrictedWorkspacePaths(projectRoot, env, allowManagedWorktree);
     if (normalizedPath(physical) === normalizedPath(path.parse(physical).root) || normalizedPath(logical) === normalizedPath(home) || normalizedPath(physical) === normalizedPath(realPathAllowMissing(home))) return true;
     return restricted.some(item => [logical, physical].some(candidate => isWithin(item, candidate) || isWithin(realPathAllowMissing(item), candidate)));
   } catch { return true; }
@@ -398,6 +483,7 @@ export class ConfigLoader {
   private loadError?: string;
   private snapshot?: BridgeConfig;
   private warnedMissingGhost?: string;
+  private warnedMissingWorkspaces = "";
   lastError = (): string | undefined => this.loadError;
   constructor(private readonly root = PROJECT_ROOT, private readonly warn: (message: string) => void = console.warn) {}
   getConfigSnapshot = (): BridgeConfig => {
@@ -433,33 +519,86 @@ export class ConfigLoader {
       }
       const rwGroup = Array.isArray(raw.allowed_workspaces) ? { paths: [] as string[], enablePwsh: false, explicitObject: false } : parseTier(raw.allowed_workspaces.read_write, legacyPwsh);
       const redundantGlobalPwsh = (roGroup.explicitObject || rwGroup.explicitObject) && raw.security.enable_pwsh !== undefined;
-      const normalizeRoots = (items: readonly string[]): string[] => [...new Map(items.map(item => {
-        const expanded = expandPath(item);
-        if (isForbiddenWorkspacePath(expanded, this.root)) throw new BridgeError("WORKSPACE_FORBIDDEN", "白名单包含硬性禁入目录，请修正配置。");
-        if (!fs.statSync(expanded).isDirectory()) throw new BridgeError("WORKSPACE_INVALID", "白名单条目必须为存在的目录。");
-        const physical = fs.realpathSync.native(expanded);
-        return [normalizedPath(physical), physical] as const;
-      })).values()];
-      const readonlyRoots = normalizeRoots(roGroup.paths);
+      const collectRoots = (items: readonly string[]): { existing: string[]; missing: string[] } => {
+        const existing = new Map<string, string>();
+        const missing = new Map<string, string>();
+        for (const item of items) {
+          const resolved = resolveWorkspaceEntry(item, this.root);
+          if (resolved.exists) existing.set(normalizedPath(resolved.physical), resolved.physical);
+          else missing.set(normalizedPath(resolved.logical), resolved.logical);
+        }
+        return { existing: [...existing.values()], missing: [...missing.values()] };
+      };
+      const roResult = collectRoots(roGroup.paths);
+      const rwResult = collectRoots(rwGroup.paths);
+      const readonlyRoots = roResult.existing;
       const readonlyKeys = new Set(readonlyRoots.map(normalizedPath));
-      const requestedWritable = normalizeRoots(rwGroup.paths);
+      const requestedWritable = rwResult.existing;
       const overlap = requestedWritable.some(root => readonlyKeys.has(normalizedPath(root)));
       const writableRoots = requestedWritable.filter(root => !readonlyKeys.has(normalizedPath(root)));
       const roots = [...new Map([...readonlyRoots, ...writableRoots].map(root => [normalizedPath(root), root])).values()];
+      const existingKeys = new Set(roots.map(normalizedPath));
+      const missingMap = new Map<string, MissingWorkspaceEntry>();
+      for (const [tier, items] of [["read_only", roResult.missing], ["read_write", rwResult.missing]] as const) {
+        for (const item of items) {
+          const key = normalizedPath(item);
+          if (!existingKeys.has(key) && !missingMap.has(key)) missingMap.set(key, Object.freeze({ path: item, tier }));
+        }
+      }
+      const missingWorkspaces = [...missingMap.values()];
+      // 若缺失的只读条目落在有效可写目录内，仍保留在 readonly_workspaces 中维持最长匹配只读防线。
+      const readonlyProtectionRoots = roResult.missing.filter(item => !existingKeys.has(normalizedPath(item)) && writableRoots.some(root => isWithin(root, item)));
+      const effectiveReadonlyRoots = [...readonlyRoots, ...readonlyProtectionRoots];
+      const isMissingConfigured = (candidate: string): boolean => missingWorkspaces.some(entry => isWithin(entry.path, candidate));
+      const guardedWorkspaces = [...roots, ...missingWorkspaces.map(entry => tryRealPathAllowMissing(entry.path)).filter((item): item is string => Boolean(item))];
+
       let defaultWorkspace: string | undefined;
+      let missingDefaultWorkspace: string | undefined;
       const rawDefaultWorkspace = raw.default_workspace?.trim();
       if (rawDefaultWorkspace) {
         const expandedDefault = expandPath(rawDefaultWorkspace);
-        if (isForbiddenWorkspacePath(expandedDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 属于硬性禁入目录，请修正配置。");
-        if (!fs.existsSync(expandedDefault) || !fs.statSync(expandedDefault).isDirectory()) throw new BridgeError("DEFAULT_WORKSPACE_INVALID", "default_workspace 必须为已存在的目录。");
-        const physicalDefault = fs.realpathSync.native(expandedDefault);
-        if (isForbiddenWorkspacePath(physicalDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 指向硬性禁入目录，请修正配置。");
-        if (!roots.some(root => isWithin(root, physicalDefault))) throw new BridgeError("DEFAULT_WORKSPACE_NOT_ALLOWED", "default_workspace 必须位于 allowed_workspaces（read_write 或 read_only）白名单内。");
-        defaultWorkspace = physicalDefault;
+        if (isLogicallyForbiddenWorkspacePath(expandedDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 属于硬性禁入目录，请修正配置。");
+        let defaultStat: fs.Stats | undefined;
+        try {
+          defaultStat = fs.statSync(expandedDefault);
+        } catch (error) {
+          if (!isMissingPathError(error, expandedDefault)) throw error;
+          let logicalDefault = expandedDefault;
+          try {
+            const resolvedDefault = realPathAllowMissing(expandedDefault);
+            if (isForbiddenWorkspacePath(resolvedDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 指向硬性禁入目录，请修正配置。");
+            logicalDefault = resolvedDefault;
+          } catch (inner) {
+            if (inner instanceof BridgeError) throw inner;
+          }
+          if (isMissingConfigured(logicalDefault)) {
+            missingDefaultWorkspace = logicalDefault;
+          } else {
+            throw new BridgeError("DEFAULT_WORKSPACE_INVALID", "default_workspace 必须为已存在的目录。");
+          }
+        }
+        if (defaultStat) {
+          if (!defaultStat.isDirectory()) throw new BridgeError("DEFAULT_WORKSPACE_INVALID", "default_workspace 必须为已存在的目录。");
+          if (isForbiddenWorkspacePath(expandedDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 属于硬性禁入目录，请修正配置。");
+          const physicalDefault = fs.realpathSync.native(expandedDefault);
+          if (isForbiddenWorkspacePath(physicalDefault, this.root)) throw new BridgeError("DEFAULT_WORKSPACE_FORBIDDEN", "default_workspace 指向硬性禁入目录，请修正配置。");
+          if (!roots.some(root => isWithin(root, physicalDefault))) throw new BridgeError("DEFAULT_WORKSPACE_NOT_ALLOWED", "default_workspace 必须位于 allowed_workspaces（read_write 或 read_only）白名单内。");
+          defaultWorkspace = physicalDefault;
+        }
       }
-      const worktreeRoot = assertStoreRoot({ projectRoot: this.root, allowed_workspaces: roots, isolation: { worktree_root: raw.isolation.worktree_root } });
-      const worktreeWorkspaces = normalizeRoots(raw.isolation.worktree_workspaces ?? []);
-      if (worktreeWorkspaces.some(item => !writableRoots.some(root => isWithin(root, item)) || workspaceAccess({ allowed_workspaces: roots, writable_workspaces: writableRoots, readonly_workspaces: readonlyRoots }, item) !== "read-write")) throw new BridgeError("WORKTREE_WORKSPACE_INVALID", "强制 Worktree 的目录必须位于可读可改白名单内，且不能属于只读档。");
+      const worktreeRoot = assertStoreRoot({ projectRoot: this.root, allowed_workspaces: guardedWorkspaces, isolation: { worktree_root: raw.isolation.worktree_root } });
+      const worktreeResult = collectRoots(raw.isolation.worktree_workspaces ?? []);
+      const worktreeWorkspaces = worktreeResult.existing;
+      const missingRwRoots = missingWorkspaces.filter(entry => entry.tier === "read_write").map(entry => entry.path);
+      const allRoGuards = [...effectiveReadonlyRoots, ...roResult.missing];
+      const isMissingWritableConfigured = (candidate: string): boolean =>
+        missingRwRoots.some(rwPath => isWithin(rwPath, candidate))
+        && !allRoGuards.some(roPath => isWithin(roPath, candidate) && normalizedPath(roPath).length >= Math.max(...missingRwRoots.filter(rwPath => isWithin(rwPath, candidate)).map(rwPath => normalizedPath(rwPath).length)));
+      if (worktreeResult.missing.some(item => !isMissingWritableConfigured(item))) {
+        throw new BridgeError("WORKTREE_WORKSPACE_INVALID", "强制 Worktree 的目录必须已存在且位于可读可改白名单内（仅当所属 read_write 白名单目录整体不存在时才随之跳过）。");
+      }
+      const missingWorktreeWorkspaces = worktreeResult.missing;
+      if (worktreeWorkspaces.some(item => !writableRoots.some(root => isWithin(root, item)) || workspaceAccess({ allowed_workspaces: roots, writable_workspaces: writableRoots, readonly_workspaces: effectiveReadonlyRoots }, item) !== "read-write")) throw new BridgeError("WORKTREE_WORKSPACE_INVALID", "强制 Worktree 的目录必须位于可读可改白名单内，且不能属于只读档。");
       for (const uri of raw.oauth.allowed_redirect_uris) {
         const url = new URL(uri);
         if (url.protocol !== "https:" || url.hash || url.username || url.password || uri.includes("*")) throw new BridgeError("REDIRECT_INVALID", "回调地址必须是无通配符、无片段、无凭据的精确 HTTPS 地址。");
@@ -480,7 +619,7 @@ export class ConfigLoader {
       const ghostRaw = raw.ghost ?? ghostDefaults;
       let missingGhost: string | undefined;
       if (ghostRaw.enabled) {
-        const physical = validateGhostBinaryPath(ghostRaw.binary, { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot });
+        const physical = validateGhostBinaryPath(ghostRaw.binary, { projectRoot: this.root, allowedWorkspaces: guardedWorkspaces, worktreeRoot });
         if (!fs.existsSync(physical)) missingGhost = physical;
         else if (!fs.statSync(physical).isFile()) throw new BridgeError("GHOST_BINARY_INVALID", "Ghost 路径必须指向普通可执行文件。");
       }
@@ -524,7 +663,7 @@ export class ConfigLoader {
         if (profile.env_script) {
           envScript = validateExternalBinaryPath(
             profile.env_script,
-            { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot },
+            { projectRoot: this.root, allowedWorkspaces: guardedWorkspaces, worktreeRoot },
             [".bat", ".cmd"],
             "BUILD_ENV_SCRIPT",
             `构建环境脚本(${profileName})`
@@ -547,21 +686,44 @@ export class ConfigLoader {
         });
       }
       const validatedWorkspaceProfiles: Record<string, readonly string[]> = {};
+      const missingBuildWorkspaces: string[] = [];
       for (const [rawWs, profileList] of Object.entries(buildRaw.workspace_profiles)) {
         const expandedWs = expandPath(rawWs);
-        if (isForbiddenWorkspacePath(expandedWs, this.root)) {
+        if (isLogicallyForbiddenWorkspacePath(expandedWs, this.root)) {
           throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 包含禁入目录：${rawWs}`);
-        }
-        const physicalWs = fs.existsSync(expandedWs) ? fs.realpathSync.native(expandedWs) : realPathAllowMissing(expandedWs);
-        if (!roots.some(root => isWithin(root, physicalWs))) {
-          throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 路径必须位于 allowed_workspaces 内：${rawWs}`);
         }
         for (const name of profileList) {
           if (!Object.hasOwn(validatedProfiles, name)) {
             throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 引用了未定义的配方：${name}`);
           }
         }
-        validatedWorkspaceProfiles[physicalWs] = Object.freeze([...new Set(profileList)]);
+        if (fs.existsSync(expandedWs)) {
+          if (isForbiddenWorkspacePath(expandedWs, this.root)) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 包含禁入目录：${rawWs}`);
+          }
+          const physicalWs = fs.realpathSync.native(expandedWs);
+          if (isForbiddenWorkspacePath(physicalWs, this.root)) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 包含禁入目录：${rawWs}`);
+          }
+          if (!roots.some(root => isWithin(root, physicalWs))) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 路径必须位于 allowed_workspaces 内：${rawWs}`);
+          }
+          validatedWorkspaceProfiles[physicalWs] = Object.freeze([...new Set(profileList)]);
+        } else {
+          const resolvedWs = tryRealPathAllowMissing(expandedWs);
+          if (resolvedWs && isForbiddenWorkspacePath(resolvedWs, this.root)) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 包含禁入目录：${rawWs}`);
+          }
+          const candidateWs = resolvedWs ?? expandedWs;
+          if (isMissingConfigured(candidateWs)) {
+            missingBuildWorkspaces.push(candidateWs);
+            continue;
+          }
+          if (!roots.some(root => isWithin(root, candidateWs))) {
+            throw new BridgeError("BUILD_CONFIG_INVALID", `build.workspace_profiles 路径必须位于 allowed_workspaces 内：${rawWs}`);
+          }
+          validatedWorkspaceProfiles[candidateWs] = Object.freeze([...new Set(profileList)]);
+        }
       }
       const buildSnapshot: BuildSettings = Object.freeze({
         enabled: buildRaw.enabled,
@@ -579,7 +741,7 @@ export class ConfigLoader {
           if (srv.enabled) {
             validateExternalBinaryPath(
               srv.command,
-              { projectRoot: this.root, allowedWorkspaces: roots, worktreeRoot },
+              { projectRoot: this.root, allowedWorkspaces: guardedWorkspaces, worktreeRoot },
               [".exe"],
               "MCP",
               `外部 MCP(${serverName})`
@@ -644,7 +806,8 @@ export class ConfigLoader {
         server: Object.freeze({ host, port, public_base_url: base.replace(/\/$/, "") }),
         allowed_workspaces: Object.freeze(roots),
         writable_workspaces: Object.freeze(writableRoots),
-        readonly_workspaces: Object.freeze(readonlyRoots),
+        readonly_workspaces: Object.freeze(effectiveReadonlyRoots),
+        ...(missingWorkspaces.length ? { missing_workspaces: Object.freeze(missingWorkspaces) } : {}),
         ...(defaultWorkspace ? { default_workspace: defaultWorkspace } : {}),
         pwsh_access: tierPwsh,
         ...(rwGroup.sandbox === "full_access" ? { pwsh_rw_sandbox: "full_access" as const } : {}),
@@ -671,6 +834,16 @@ export class ConfigLoader {
       this.loadError = undefined; this.failedSignature = undefined;
       if (missingGhost && missingGhost !== this.warnedMissingGhost) this.warn("本机未找到 Ghost MCP 可执行文件，首次调用前请检查 config.yaml 的 ghost.binary 路径。");
       this.warnedMissingGhost = missingGhost;
+      const missingSummaryParts: string[] = [];
+      if (missingWorkspaces.length) missingSummaryParts.push(`allowed_workspaces: ${missingWorkspaces.map(item => `${item.path}(${item.tier})`).join(", ")}`);
+      if (missingDefaultWorkspace) missingSummaryParts.push(`default_workspace: ${missingDefaultWorkspace}（已降级为未设置）`);
+      if (missingWorktreeWorkspaces.length) missingSummaryParts.push(`worktree_workspaces: ${missingWorktreeWorkspaces.join(", ")}`);
+      if (missingBuildWorkspaces.length) missingSummaryParts.push(`build.workspace_profiles: ${missingBuildWorkspaces.join(", ")}`);
+      const missingWarningKey = missingSummaryParts.join(" | ");
+      if (missingWarningKey && missingWarningKey !== this.warnedMissingWorkspaces) {
+        this.warn(`已自动跳过不存在的工作区目录，服务继续运行（请按需清理 config.yaml）：${missingWarningKey}`);
+      }
+      this.warnedMissingWorkspaces = missingWarningKey;
       if (legacy) this.warn("allowed_workspaces 旧数组格式已按只读加载；请迁移到 read_write / read_only 两档配置。");
       if (overlap) this.warn("同一物理工作区同时出现在两档配置中，已按只读优先移出 read_write。");
       if (redundantGlobalPwsh) this.warn("已按 allowed_workspaces 各档 enable_pwsh 生效；建议移除旧的 security.enable_pwsh。");

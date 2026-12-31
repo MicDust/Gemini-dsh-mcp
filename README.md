@@ -215,11 +215,11 @@ allowed_workspaces:
       - "C:/Documents"
       - "C:/Projects/YourRepo/reference"
 
-# 可选：未指定工作区时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（须已存在且位于上方白名单内；留空或省略表示不设默认工作区）
+# 可选：未指定工作区时，dsh_inspect / dsh_edit / dsh_pwsh / dsh_codegraph 默认使用的工作空间（位于上方白名单内；留空或省略表示不设默认工作区；若对应目录已失效则自动降级为未设置并告警）
 default_workspace: "C:/Projects/PlainFolder"
 ```
 
-空子键或 `null` 按空数组处理；旧写法依然兼容读取。目录必须已存在；配置 `default_workspace` 后，未指定项目时省略 `workspace` 会自动回落到该目录（支持热更新；`dsh_skill` 与 `dsh_history` 保持原语义不受影响）；在同一聊天窗口选定其他项目后，由 Gemini 对话上下文在后续调用中显式传入该项目路径（或活跃 `task_id`），多聊天窗口互不串台。Git 子目录默认可原地编辑，快照仅限该子目录，Worktree 模式则须使用仓库根目录。任务创建后切回只读仍可读取、审阅、收尾；移出白名单暂停访问并停止自动回收，重新加入后可收尾。配置热更新只影响新建任务的模式，既有原地任务仍自动复用。
+空子键或 `null` 按空数组处理；旧写法依然兼容读取。如果某个白名单目录已删除或在其他电脑上不存在（含未挂载盘符），加载时会自动跳过、输出告警并在 `workspace_list` 的 `missing_workspaces` 中提示，不会导致整个桥接服务无法启动（硬性禁入目录与普通文件仍会被拒绝）；配置 `default_workspace` 后，未指定项目时省略 `workspace` 会自动回落到该目录（支持热更新；`dsh_skill` 与 `dsh_history` 保持原语义不受影响）；在同一聊天窗口选定其他项目后，由 Gemini 对话上下文在后续调用中显式传入该项目路径（或活跃 `task_id`），多聊天窗口互不串台。Git 子目录默认可原地编辑，快照仅限该子目录，Worktree 模式则须使用仓库根目录。任务创建后切回只读仍可读取、审阅、收尾；移出白名单暂停访问并停止自动回收，重新加入后可收尾。配置热更新只影响新建任务的模式，既有原地任务仍自动复用。
 
 `isolation` 的五个可选配置（旧的两个必填键无需改动）：
 
@@ -228,7 +228,7 @@ isolation:
   worktree_root: "%LOCALAPPDATA%/gemini-dsh-bridge/worktrees"
   branch_prefix: "task/gemini-"
   git_mode: "in_place"                  # 或 worktree
-  worktree_workspaces: []                # 目录须存在且位于可写白名单内
+  worktree_workspaces: []                # 位于可写白名单内；不存在的失效目录自动跳过并告警
   implicit_task_ttl_hours: 48             # >0 且不超过 8760
   max_backup_total_mb: 256                # 整数 1～65536，建议至少 64
   max_git_snapshots_per_repo: 10          # 整数 1～100

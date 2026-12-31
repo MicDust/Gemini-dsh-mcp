@@ -676,6 +676,7 @@ export class ToolBridge {
           };
         }),
         ...(untracked.length ? { untracked_managed_dirs: { store_root: config.isolation.worktree_root, dirs: untracked, warning: "发现未记录在任务索引中的托管目录；桥接器未擅自删除，请在本机人工核对后决定保留或清理。" } } : {}),
+        ...(config.missing_workspaces?.length ? { missing_workspaces: config.missing_workspaces, missing_workspaces_warning: "以下配置在 config.yaml 中的工作区目录当前不存在，已自动跳过以保持桥接服务正常运行；请在本机清理或修正 config.yaml。" } : {}),
         ...(active.length > visible.length ? { paused_tasks: active.length - visible.length, task_warning: "有任务因工作区移出白名单暂停，请重新加入后收尾。" } : {}),
         ...(this.configError() ? { config_warning: "配置存在语法或校验错误，正使用旧快照，写操作与命令已暂停。" } : {}),
         ...(entries.length ? {} : { message: `白名单为空，请编辑 ${config.configPath}，例如 allowed_workspaces: { read_write: { enable_pwsh: false, paths: ["C:/Projects/YourRepo"] }, read_only: { enable_pwsh: false, paths: ["C:/Documents"] } }。` })
