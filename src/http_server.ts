@@ -1,12 +1,14 @@
 ﻿import http from "node:http";
 import os from "node:os";
+import path from "node:path";
 import { timingSafeEqual, createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { ZodRawShape } from "zod";
 import type { ConfigProvider } from "./types.js";
 import type { OAuthCore } from "../scripts/oauth_core.mjs";
-import { bearerExposureDenied, createOAuth, requestOriginAllowed } from "./oauth.js";
+import { AuditLogger } from "./audit_logger.js";
+import { bearerExposureDenied, buildBearerChallenge, createOAuth, requestOriginAllowed } from "./oauth.js";
 import type { HttpInput, HttpOutput } from "./oauth.js";
 import { BRIDGE_MCP_INSTRUCTIONS, ToolBridge, descriptions, toolAnnotations, toolShapes } from "./tool_bridge.js";
 import { assertMcpSdkCompatibility, assertNodeCompatibility } from "./compat_check.js";
@@ -14,7 +16,13 @@ import { assertMcpSdkCompatibility, assertNodeCompatibility } from "./compat_che
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpOutput => ({ status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }, body: JSON.stringify(body) });
 export class HttpGateway {
   readonly oauth: OAuthCore;
-  constructor(readonly getConfig: ConfigProvider, private readonly securityWarning: (message: string) => void = console.warn) { this.oauth = createOAuth(getConfig); }
+  private readonly audit: AuditLogger;
+  constructor(readonly getConfig: ConfigProvider, private readonly securityWarning: (message: string) => void = console.warn) {
+    this.audit = new AuditLogger(path.join(getConfig().projectRoot, "logs", "audit.jsonl"));
+    this.oauth = createOAuth(getConfig, event => {
+      this.audit.record("oauth_token", {}, 0, event.code, { grant_type: event.grant_type, http_status: event.status });
+    });
+  }
   async route(input: HttpInput, mcp: () => Promise<HttpOutput>): Promise<HttpOutput> {
     input = { ...input, headers: Object.fromEntries(Object.entries(input.headers).map(([name, value]) => [name.toLowerCase(), value])) };
     const config = this.getConfig();
@@ -31,7 +39,7 @@ export class HttpGateway {
       const token = /^Bearer (.+)$/i.exec(input.headers.authorization || "")?.[1] || "";
       authorized = timingSafeEqual(createHash("sha256").update(token).digest(), createHash("sha256").update(config.env.staticToken).digest());
     }
-    if (!authorized) return json(401, { error: "请先完成授权。" }, { "www-authenticate": `Bearer resource_metadata="${config.server.public_base_url}/.well-known/oauth-protected-resource"` });
+    if (!authorized) return json(401, { error: "请先完成授权。" }, { "www-authenticate": buildBearerChallenge(config.server.public_base_url, input.headers.authorization) });
     if (input.method !== "POST") return json(405, { error: "此无状态端点仅接受 POST。" }, { allow: "POST" });
     return mcp();
   }

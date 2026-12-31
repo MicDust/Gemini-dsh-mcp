@@ -21,9 +21,11 @@ export function summarizeArguments(args: Record<string, unknown>): Record<string
     }
     return JSON.parse(redact(JSON.stringify(summary))) as Record<string, unknown>;
   }
-  for (const key of ["workspace", "task_id", "job_id", "action", "name", "session_id", "file_path", "page", "offset", "limit", "server", "profile", "step", "target", "verify_profile", "verify_step", "max_calls"]) if (args[key] !== undefined) summary[key] = args[key];
+  for (const key of ["workspace", "task_id", "job_id", "action", "name", "session_id", "file_path", "page", "offset", "limit", "server", "profile", "step", "target", "verify_profile", "verify_step", "max_calls", "remote", "stage_all_tracked", "push_after_commit"]) if (args[key] !== undefined) summary[key] = args[key];
   if (typeof args.patch === "string") summary.patch_bytes = Buffer.byteLength(args.patch);
   if (typeof args.script === "string") summary.script_bytes = Buffer.byteLength(args.script);
+  if (typeof args.commit_message === "string") summary.commit_message_bytes = Buffer.byteLength(args.commit_message);
+  if (Array.isArray(args.files)) summary.files_count = args.files.length;
   if (Array.isArray(args.ops)) summary.ops = args.ops.map(value => {
     const op = value && typeof value === "object" ? value as Record<string, unknown> : {};
     return { kind: op.kind, file_path: op.file_path, offset: op.offset, limit: op.limit, ...(op.recursive === undefined ? {} : { recursive: op.recursive }) };

@@ -16,6 +16,14 @@ export function bearerExposureDenied(headers) {
   if (["tailscale-user-login", "tailscale-user-name", "tailscale-headers-info", "x-forwarded-for", "x-forwarded-host", "forwarded"].some(key => Object.hasOwn(lower, key))) return true;
   return !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i.test(lower.host || "");
 }
+// 按 RFC 6750 §3.1：未携带凭据的首次发现请求不附带 error；携带了过期或无效 Bearer 令牌时明确返回 invalid_token 以触发客户端自动 refresh_token。
+export function buildBearerChallenge(baseUrl, authorization) {
+  const metadata = `resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`;
+  if (typeof authorization === "string" && authorization.trim().length > 0) {
+    return `Bearer error="invalid_token", error_description="The access token expired or is invalid", ${metadata}`;
+  }
+  return `Bearer ${metadata}`;
+}
 export function validateAuthorization(params, client, settings, probe = false) {
   if (!client || params.client_id !== client.client_id) return "客户端不存在。";
   if (params.response_type !== "code") return "仅支持授权码流程。";
@@ -442,33 +450,40 @@ export class OAuthCore {
     }
     if (request.method === "POST" && route === "/oauth/token") {
       const body = request.body || {};
+      const grantLabel = typeof body.grant_type === "string" && /^[a-z0-9_.:-]{1,40}$/i.test(body.grant_type) ? body.grant_type : "unknown";
+      const reportToken = (response, code) => {
+        try { this.options.onTokenEvent?.({ grant_type: grantLabel, status: response.status, code }); } catch {}
+        return response;
+      };
       let clientId = body.client_id, secret = body.client_secret;
       let basic = false;
       if (/^Basic /i.test(request.headers.authorization || "")) {
         basic = true;
         const decoded = Buffer.from(request.headers.authorization.slice(6), "base64").toString("utf8"), split = decoded.indexOf(":");
-        if (split < 0) return failure(401, "invalid_client", "客户端凭据格式无效。");
+        if (split < 0) return reportToken(failure(401, "invalid_client", "客户端凭据格式无效。"), "invalid_client");
         try { clientId = decodeURIComponent(decoded.slice(0, split)); secret = decodeURIComponent(decoded.slice(split + 1)); }
-        catch { return failure(401, "invalid_client", "客户端凭据编码无效。"); }
+        catch { return reportToken(failure(401, "invalid_client", "客户端凭据编码无效。"), "invalid_client"); }
       }
       const client = this.clients(settings).find(item => item.client_id === clientId);
-      if (!client) return failure(401, "invalid_client", "客户端不存在。");
+      if (!client) return reportToken(failure(401, "invalid_client", "客户端不存在。"), "invalid_client");
       const method = client.token_endpoint_auth_method;
       // Google DCR 注册时声明 client_secret_post，实际换票可能改发 Authorization: Basic；对所有机密客户端同时兼容两种标准传参并恒定时间核对哈希。
-      if (method !== "none" && (!client.client_secret_hash || !secret || !constantSecretEqual(hashToken(String(secret)), String(client.client_secret_hash)))) return failure(401, "invalid_client", "客户端凭据无效。");
+      if (method !== "none" && (!client.client_secret_hash || !secret || !constantSecretEqual(hashToken(String(secret)), String(client.client_secret_hash)))) return reportToken(failure(401, "invalid_client", "客户端凭据无效。"), "invalid_client");
       if (body.grant_type === "authorization_code") {
         const key = hashToken(String(body.code || "")), code = this.codes.get(key);
-        if (!code || code.expiresAt <= this.now() || code.client_id !== clientId || code.redirect_uri !== body.redirect_uri || !redirectAllowed(code.redirect_uri, settings, this.options.probe) || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "") || pkceChallenge(body.code_verifier) !== code.code_challenge) return failure(400, "invalid_grant", "授权码、回调地址或 PKCE 校验无效。");
+        if (!code || code.expiresAt <= this.now() || code.client_id !== clientId || code.redirect_uri !== body.redirect_uri || !redirectAllowed(code.redirect_uri, settings, this.options.probe) || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "") || pkceChallenge(body.code_verifier) !== code.code_challenge) return reportToken(failure(400, "invalid_grant", "授权码、回调地址或 PKCE 校验无效。"), "invalid_grant");
         this.codes.delete(key);
-        return this.issue(clientId, undefined, code.scope, "authorization_code");
+        const issued = this.issue(clientId, undefined, code.scope, "authorization_code");
+        return reportToken(issued, issued.status === 200 ? "OK" : "issue_rejected");
       }
       if (body.grant_type === "refresh_token") {
         this.refreshTokens();
         const previous = this.tokens.find(token => token.refresh_hash === hashToken(String(body.refresh_token || "")) && token.client_id === clientId && token.refresh_expires_at > this.now());
-        if (!previous) return failure(400, "invalid_grant", "刷新令牌无效、已过期或已轮换。");
-        return this.issue(clientId, previous, previous.scope, "refresh_token");
+        if (!previous) return reportToken(failure(400, "invalid_grant", "刷新令牌无效、已过期或已轮换。"), "invalid_grant");
+        const issued = this.issue(clientId, previous, previous.scope, "refresh_token");
+        return reportToken(issued, issued.status === 200 ? "OK" : "issue_rejected");
       }
-      return failure(400, "unsupported_grant_type", "仅支持授权码与刷新令牌。");
+      return reportToken(failure(400, "unsupported_grant_type", "仅支持授权码与刷新令牌。"), "unsupported_grant_type");
     }
     return failure(404, "not_found", "接口不存在或请求方法不支持。");
   }

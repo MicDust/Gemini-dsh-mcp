@@ -123,14 +123,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\init_env.ps1
 4. 用户反馈连上后，用 `Test-Path .\data\tokens.json` 确认已生成令牌哈希文件（绝不打印文件内容）。
 5. **配置静默只读权限并避开 Gemini 状态回退 Bug**：
    - 在 Gemini 连接器设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）将工具权限设为 **“始终允许（Always allow）”**。已启用且声明 `readOnlyHint: true` 的工具可免确认，全部开启时最多 10 个。
-   - 触发 `dsh_edit`、`dsh_build`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill`、`dsh_mcp_act` 或 `dsh_ghost_act` 的确认卡片时，**在聊天弹窗中只点“允许一次（Allow once）”**，避免 Gemini 将网页设置重置回“每次询问”。
+   - 触发 `dsh_edit`、`dsh_build`、`dsh_git`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill`、`dsh_mcp_act` 或 `dsh_ghost_act` 的确认卡片时，**在聊天弹窗中只点“允许一次（Allow once）”**，避免 Gemini 将网页设置重置回“每次询问”。
    - 升级工具 Schema 或新增 Ghost 工具后，在 `https://gemini.google.com/customize/connectors` 与 `https://myaccount.google.com/linkedapps` 清理旧绑定。启用了 `lock_registration_after_bind: true` 时，用 `npm run clients:revoke -- --all` 解锁，再重新关联以刷新 Gemini 缓存的工具 Schema。
 
 ### Step 7：按需配置工作区白名单与加固（可选）
 
 - 按实际授权写入 `config.yaml` 的 `allowed_workspaces.read_write`（可读可改，内含 `enable_pwsh` 与 `paths`）或 `allowed_workspaces.read_only`（只读不改，内含 `enable_pwsh` 与 `paths`），保存为单份 UTF-8 BOM，**无需重启服务即刻热生效**。目录必须已存在且不属于硬性禁入目录；空子键按空数组处理，旧数组全部按只读加载并告警。可选配置 `default_workspace`（须已存在、非禁入且位于白名单内，热生效）作为未指定项目时 `dsh_inspect` / `dsh_edit` / `dsh_pwsh` / `dsh_codegraph` 的默认工作空间。
 - `dsh_skill` 默认只读接入 `~/.agents/skills` 及指定白名单工作区的 `.agents/skills`，不执行脚本；`skills.user_dir` 禁止指向 `.claude/.codex/.dsh` 等禁入目录，目录联接与软链也不能绕过物理路径校验。
-- 默认暴露 9 个基础工具（7 个只读、2 个需确认）。开启 `build.enabled` 增加 `dsh_build`（以及 `dsh_job`/`dsh_job_kill`）；任一档开启 `enable_pwsh` 增加 `dsh_pwsh`（以及 `dsh_job`/`dsh_job_kill`）；开启 `mcp_gateway.enabled` 增加 `dsh_mcp`，再开启 `mcp_gateway.allow_actions` 增加 `dsh_mcp_act`；开启 `ghost.enabled` 增加免弹窗的 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认的 `dsh_ghost_act`。全部开启时最多 17 个工具，其中最多 10 个只读、7 个需确认。
+- 默认暴露 9 个基础工具（7 个只读、2 个需确认）。开启 `build.enabled` 增加 `dsh_build`（以及 `dsh_job`/`dsh_job_kill`）；开启 `git.enabled` 增加受控 `dsh_git`；任一档开启 `enable_pwsh` 增加 `dsh_pwsh`（以及 `dsh_job`/`dsh_job_kill`）；开启 `mcp_gateway.enabled` 增加 `dsh_mcp`，再开启 `mcp_gateway.allow_actions` 增加 `dsh_mcp_act`；开启 `ghost.enabled` 增加免弹窗的 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认的 `dsh_ghost_act`。全部开启时最多 18 个工具，其中最多 10 个只读、8 个需确认。
 - `config.yaml` 的 `ghost.enabled` 与 `ghost.allow_actions` 默认关闭。`ghost.binary` 默认 `~/.agents/tools/ghost/ghost-mcp.exe`，必须在桥接目录、托管区和任何工作区白名单之外。`call_timeout_ms` 默认为 25000，`idle_shutdown_minutes` 默认为 10（0 关闭空闲回收），`max_image_kb` 默认为 1536。桥接固定 `GHOST_SHELL=off` 和 `GHOST_FOCUS_POLICY=background`，禁止通过 Ghost 启动程序、使用 Shell、读取剪贴板、操控浏览器或直接发网络请求。截图可能携带用户的本机隐私并传到 Gemini 云端，敏感窗口使用 `include_images=false`。
 - 可写目录默认原地直改，包含已提交 Git 根及子目录；同目录省略 task_id 自动复用，父子任务仍互斥。逐文件备份是 discard 唯一恢复依据，Git 私有快照仅供审阅和人工恢复，失败降级备份并提示。嵌套其他已提交仓库与异常元数据仍拒绝编辑；嵌套白名单最长匹配，同路径只读优先。
 - `isolation.git_mode: worktree` 或 `worktree_workspaces` 可对有提交的 Git 根开启外部 Worktree；子目录不得使用 Worktree。原地任务无需显式收尾，默认闲置 48 小时或总备份超 256 MiB 自动 keep 并清理备份与快照，之后不能 discard；Worktree 须显式收尾。可选配置还包括每仓库最多 10 个私有快照，超限只摘快照不丢逐文件备份。

@@ -2,8 +2,8 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshJobRead, DshToolName, DshToolResult, SandboxMode, ToolContentBlock, ToolReply } from "./types.js";
-import { assertFileAllowed, buildSettings, ghostSettings, isolationSettings, mcpGatewaySettings, useWorktree, isWithin, normalizedPath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
+import type { AgentHandle, BridgeConfig, BridgeToolAnnotations, ConfigProvider, DshAgent, DshContext, DshJobRead, DshToolName, DshToolResult, SandboxMode, ToolContentBlock, ToolReply, WorkspaceAccess } from "./types.js";
+import { assertFileAllowed, buildSettings, ghostSettings, gitSettings, isolationSettings, mcpGatewaySettings, useWorktree, isWithin, normalizedPath, pwshAccess, pwshRwSandbox, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, workspaceAccess, workspacePwshEnabled, sanitizeSearchOutput, stripSpill } from "./config_loader.js";
 import { BridgeError, capOutput, errorCode, errorText, KeyedQueue, MAX_OUTPUT_BYTES, redact } from "./common.js";
 import { executeWorktreeDelete, gitExec, parseStatusZ, probeGit, runSafeHostGit, WorktreeManager } from "./worktree_manager.js";
 import { assertSafeInPlaceTarget, executeInPlaceDelete, inspectInPlaceRecovery, prepareInPlaceWrite } from "./in_place_backup.js";
@@ -21,6 +21,7 @@ import { assertFileSnapshotUnchanged, preflightPatch, sha256Bytes } from "./patc
 import { runExploreScript } from "./explore_runner.js";
 import { buildCompactSkillsCatalog, buildProjectBrief, findWorkspaceBuildProfiles, resolveFocusWorkspace } from "./project_brief.js";
 import { McpGateway } from "./mcp_gateway.js";
+import { runControlledGit } from "./git_runner.js";
 
 const LOCK_WAIT_MS = 8_000;
 const BATCH_TIME_BUDGET_MS = 25_000;
@@ -34,7 +35,8 @@ export const BRIDGE_MCP_INSTRUCTIONS = [
   "2. 命中专业流程时先调用 dsh_skill(action=\"load\") 加载完整技能说明。",
   "3. 摸清代码优先使用 dsh_codegraph（有索引时）与 dsh_explore（单次静默请求内运行多跳只读 glob/grep/read/codegraph），减少往返次数。",
   "4. 修改代码优先使用 dsh_edit 的 patch 参数（Codex 风格多文件 4 级模糊匹配、零写入预检）；若已启用构建，可同时传 verify_profile 在同一回合完成修改与编译/测试诊断。",
-  "5. 独立编译与测试优先调用 dsh_build（固定白名单配方，自动提炼 MSVC/CMake/GCC/TS 错误与输出尾部），长任务转后台后用只读 dsh_job 静默轮询；仅在配方未覆盖时再考虑 dsh_pwsh。"
+  "5. 独立编译与测试优先调用 dsh_build（固定白名单配方，自动提炼 MSVC/CMake/GCC/TS 错误与输出尾部），长任务转后台后用只读 dsh_job 静默轮询；仅在配方未覆盖时再考虑 dsh_pwsh。",
+  "6. 原地 Git 仓库（in-place-git）的 dsh_pwsh 固定为只读沙盒；如需执行 Git 暂存提交、快进拉取或常规推送，请调用受控工具 dsh_git（若已启用）。"
 ].join("\n");
 export const toolShapes = {
   workspace_list: {
@@ -77,6 +79,16 @@ export const toolShapes = {
     step: z.enum(["configure", "build", "test", "clean"]).default("build"),
     target: z.string().min(1).max(128).optional(),
     foreground_ms: z.number().int().min(0).max(35000).optional()
+  },
+  dsh_git: {
+    workspace: workspace.optional(),
+    task_id: taskId.optional(),
+    action: z.enum(["status", "commit", "pull", "push"]),
+    files: z.array(z.string().min(1).max(4096)).min(1).max(128).optional(),
+    stage_all_tracked: z.boolean().default(false),
+    commit_message: z.string().trim().min(1).max(4096).optional(),
+    remote: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/).default("origin"),
+    push_after_commit: z.boolean().default(false)
   },
   dsh_review: { task_id: taskId, file_path: z.string().max(4096).optional(), page: z.number().int().positive().default(1) },
   dsh_finish: { task_id: taskId, action: z.enum(["keep", "discard"]), commit_message: z.string().min(1).max(4096).optional() },
@@ -135,6 +147,7 @@ export const toolAnnotations: Record<ToolName, BridgeToolAnnotations> = {
   dsh_explore: READ_ONLY_ANNOTATIONS,
   dsh_edit: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
   dsh_build: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
+  dsh_git: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
   dsh_review: READ_ONLY_ANNOTATIONS,
   dsh_finish: Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }),
   dsh_history: READ_ONLY_ANNOTATIONS,
@@ -154,10 +167,11 @@ export const descriptions: Record<ToolName, string> = {
   dsh_explore: "在受限只读 JavaScript 沙盒内运行多跳探索脚本（仅暴露 glob/grep/read/codegraph/skill/log，无 Node I/O 与网络），可在单次静默请求内完成搜索→过滤→读多处代码。带 task_id 时 read 自动登记已读版本。",
   dsh_edit: "支持 ops（edit/write/delete，非空目录删除须 recursive: true）或 Codex 风格多文件模糊 patch（二选一；patch 全量零写入预检、4 级模糊匹配并保留 BOM/CRLF）。默认原地直改立即生效，同工作区省略 task_id 自动复用；逐文件备份是撤销依据，Git 另存私有快照。可选传 verify_profile/verify_step 在修改成功后立即执行受控构建并返回错误诊断与验证状态。",
   dsh_build: "按 config.yaml 预置的固定 argv 构建配方（无 Shell）执行 configure/build/test/clean。默认原地增量构建，复用已有 build/ 与缓存；若目标工作区处于活跃 Worktree 任务则构建隔离副本。自动剔除桥接密钥、提炼 MSVC/CMake/GCC/TS 错误并保留输出尾部；超过前台时限转后台返回 job_id。",
+  dsh_git: "受控执行 Git 状态查询（status）、指定文件暂存提交（commit，可选 push_after_commit=true 同回合推送）、快进拉取（pull --ff-only）与常规推送（push）。无 Shell 直调 git.exe，仅允许操作 read_write 可写仓库，自动拦截敏感文件暂存、禁用 hooks/fsmonitor 并硬性禁止强推覆盖历史。",
   dsh_review: "分页审阅任务差异、验证状态、文件与目录删除及外部改动；Git 原地任务还列出相对私有快照的其他变化（仅路径）并给出人工恢复指引；敏感内容隐藏，切回只读仍可审阅。",
   dsh_finish: "原地模式可选：keep 保留改动并清理备份与私有快照，不创建提交；discard 只用逐文件备份，经全量冲突预检恢复原文件及原有空目录。Worktree 仍须收尾，keep 生成快照分支并自动排除未跟踪的构建输出目录。",
   dsh_history: "只读查看本机历史会话，按白名单过滤、折叠思考并脱敏；read 的 offset 每二十递增代表下一页。",
-  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（可传 task_id 或 workspace；两者均省略时使用 default_workspace）。Git 原地任务及免任务已提交 Git 目录一律用 read-only 沙盒；Worktree 副本及无 Git/无提交可写目录用 workspace-write；只读档用 read-only。常规编译请优先使用 dsh_build。",
+  dsh_pwsh: "按目标档位的 enable_pwsh 执行 PowerShell（可传 task_id 或 workspace；两者均省略时使用 default_workspace）。当 read_write 配置 sandbox: full_access 时，可写工作区以本机当前账户完全权限运行（无低完整性/命名管道/盘符 ACL 限制，支持管道重定向与 pip/包缓存）；默认 restricted 模式下原地已提交 Git 用 read-only、其余可写目录用 workspace-write（受限沙盒下调用外部程序请勿加 2>&1 或 | 管道，或包在 cmd /c 中）；只读档始终用 read-only。常规编译请优先使用 dsh_build。",
   dsh_job: "只读查看仍在白名单内的本桥接后台命令或构建任务（build-*）列表、增量输出与已结束构建的错误提炼摘要；不终止进程。",
   dsh_job_kill: "停止本桥接所属的后台命令或构建任务（build-*）进程树；即使目标工作区已移出白名单或配置热加载失败，仍可执行止损。",
   dsh_mcp: "零重绑外部本地 MCP 网关只读通道：manifest 查看已配置服务清单，describe 查看工具参数 schema，call 仅放行 allow_read 内且未发生只读契约漂移的工具。",
@@ -280,6 +294,7 @@ export class ToolBridge {
     const pwsh = pwshAccess(config);
     const pwshAny = pwsh.read_write || pwsh.read_only;
     const buildEnabled = buildSettings(config).enabled;
+    const gitEnabled = gitSettings(config).enabled;
     const jobsAny = pwshAny || buildEnabled;
     const ghost = ghostSettings(config);
     const mcp = mcpGatewaySettings(config);
@@ -287,6 +302,7 @@ export class ToolBridge {
       (pwshAny || !PWSH_TOOLS.has(name))
       && (jobsAny || !JOB_TOOLS.has(name))
       && (name !== "dsh_build" || buildEnabled)
+      && (name !== "dsh_git" || gitEnabled)
       && (name !== "dsh_skill" || skillSettings(config).enabled)
       && (name !== "dsh_ghost_see" || ghost.enabled)
       && (name !== "dsh_ghost_act" || (ghost.enabled && ghost.allow_actions))
@@ -349,13 +365,13 @@ export class ToolBridge {
   private lockKeys(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>, preResolvedRoot?: string | null): string[] {
     if (tool === "dsh_inspect" || tool === "dsh_explore") return [];
     const rootKey = (target: string): string => `ws:${normalizedPath(target)}`;
-    if (typeof args.task_id === "string" && ["dsh_edit", "dsh_build", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
+    if (typeof args.task_id === "string" && ["dsh_edit", "dsh_build", "dsh_git", "dsh_review", "dsh_finish", "dsh_pwsh"].includes(tool)) {
       const task = this.manager.peek(args.task_id);
       if (!task) return [`task:${args.task_id}`];
       if (task.mode === "in-place") return [rootKey(task.workspace)];
       return tool === "dsh_finish" ? [rootKey(task.workspace), `task:${args.task_id}`] : [`task:${args.task_id}`];
     }
-    if (tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_pwsh") {
+    if (tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_git" || tool === "dsh_pwsh") {
       try {
         if (preResolvedRoot === null) return [];
         const root = preResolvedRoot ?? resolveWorkspace(config, typeof args.workspace === "string" ? args.workspace : undefined).root;
@@ -374,7 +390,7 @@ export class ToolBridge {
   }
   private reserveLocks(config: BridgeConfig, tool: ToolName, args: Record<string, unknown>): { keys: string[]; lockedDefaultRoot?: string | null; lockedBuildTaskId?: string | null; release(): void } {
     let lockedDefaultRoot: string | null | undefined;
-    if ((tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_pwsh") && typeof args.task_id !== "string" && args.workspace === undefined) {
+    if ((tool === "dsh_edit" || tool === "dsh_build" || tool === "dsh_git" || tool === "dsh_pwsh") && typeof args.task_id !== "string" && args.workspace === undefined) {
       try { lockedDefaultRoot = resolveWorkspace(config, undefined).root; }
       catch { lockedDefaultRoot = null; }
     }
@@ -445,6 +461,11 @@ export class ToolBridge {
       if (!retained) await cmdEntry.handle.dispose();
     }
   }
+  private resolvePwshSandbox(config: BridgeConfig, access: WorkspaceAccess, writableNonGitOrWorktree: boolean): SandboxMode {
+    if (access !== "read-write") return "read-only";
+    if (pwshRwSandbox(config) === "full_access") return "danger-full-access";
+    return writableNonGitOrWorktree ? "workspace-write" : "read-only";
+  }
   private assertFreshForWrite(): void {
     if (this.configError()) throw new BridgeError("CONFIG_STALE_WRITE_BLOCKED", "当前 config.yaml 热加载失败，服务正沿用旧配置快照；为防权限与预期不符，已暂停所有写入与命令操作，请修正 config.yaml 后重试。");
   }
@@ -489,7 +510,7 @@ export class ToolBridge {
     options: { lockedDefaultRoot?: string | null; lockedBuildTaskId?: string | null; noteAudit: (extra: Record<string, string | number | boolean>) => void }
   ): Promise<ExecuteResult> {
     const { lockedDefaultRoot, noteAudit } = options;
-    if (name === "dsh_edit" || name === "dsh_pwsh" || name === "dsh_build") this.assertFreshForWrite();
+    if (name === "dsh_edit" || name === "dsh_pwsh" || name === "dsh_build" || name === "dsh_git") this.assertFreshForWrite();
     if (name === "dsh_mcp" || name === "dsh_mcp_act") {
       const settings = mcpGatewaySettings(config);
       if (name === "dsh_mcp") {
@@ -522,6 +543,7 @@ export class ToolBridge {
     }
     const pwsh = pwshAccess(config);
     const buildCfg = buildSettings(config);
+    const gitCfg = gitSettings(config);
     const mcpCfg = mcpGatewaySettings(config);
     if (PWSH_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only)) throw new BridgeError("PWSH_DISABLED", "远程命令执行已关闭；如需启用请在 config.yaml 对应档位将 enable_pwsh 设为 true。");
     if (JOB_TOOLS.has(name) && !(pwsh.read_write || pwsh.read_only || buildCfg.enabled)) throw new BridgeError("PWSH_DISABLED", "远程命令与受控构建均已关闭，当前无后台任务服务可用。");
@@ -537,11 +559,14 @@ export class ToolBridge {
     }
     if (name === "workspace_list") {
       const args = z.object(toolShapes.workspace_list).strict().parse(raw);
+      const rwFullAccess = pwshRwSandbox(config) === "full_access";
       const pwshBoundary = (sandbox: string): string | undefined => sandbox === "read-only"
         ? "只读沙盒仅限制写入，但命令仍以当前 Windows 账户读取工作区外文件并联网；请勿将只读档命令等同于隔离读取。"
         : sandbox === "workspace-write"
           ? "可写沙盒允许命令写入当前目录，但仍以当前 Windows 账户读取工作区外文件并联网；且命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。"
-          : undefined;
+          : sandbox === "danger-full-access"
+            ? "当前可写工作区已开启完全权限命令模式（无 Windows 低完整性/ACL/命名管道沙盒限制，支持管道重定向、包安装与跨目录写入）；命令改动不在 dsh_edit 备份回滚范围内。"
+            : undefined;
       const entries: Array<Record<string, unknown>> = [];
       for (const root of config.allowed_workspaces) {
         const access = workspaceAccess(config, root) ?? "read-only";
@@ -559,12 +584,11 @@ export class ToolBridge {
           else if (git.kind === "inside" && git.head && !forced) editMode = "in-place-git";
           else if (git.kind === "none" || git.kind === "unborn") editMode = "in-place-backup";
           const pwshAvailable = git.kind !== "unknown" && workspacePwshEnabled(config, root);
-          let sandbox = pwshAvailable ? "read-only" : "disabled";
-          if (pwshAvailable && access === "read-write" && (git.kind === "none" || git.kind === "unborn")) sandbox = "workspace-write";
+          const sandbox = pwshAvailable ? this.resolvePwshSandbox(config, access, git.kind === "none" || git.kind === "unborn") : "disabled";
           const boundary = pwshBoundary(sandbox);
           Object.assign(entry, { git: git.kind, edit_mode: editMode, pwsh_available: pwshAvailable, pwsh_sandbox: sandbox, ...(boundary ? { pwsh_boundary: boundary } : {}), ...(reusable && !reusable.cleanupAction ? { active_task_id: reusable.id } : {}) });
           if (git.kind === "root") Object.assign(entry, { branch: (await gitExec(["-C", root, "branch", "--show-current"])).trim(), clean: !(await gitExec(["-C", root, "status", "--porcelain=v1"])).trim() });
-          if (git.kind === "inside" && access === "read-write") entry.note = forced ? "该目录配置为 Worktree，编辑请授权并使用仓库根目录。命令仅以只读沙盒运行。" : "该 Git 子目录允许原地编辑，私有快照只包含此子目录；命令仅以只读沙盒运行。";
+          if (git.kind === "inside" && access === "read-write") entry.note = forced ? "该目录配置为 Worktree，编辑请授权并使用仓库根目录。" : `该 Git 子目录允许原地编辑，私有快照只包含此子目录；命令沙盒为 ${sandbox}。`;
           if (git.kind === "unknown") entry.note = "无法安全识别 Git 状态，暂不可编辑或执行命令。";
         } catch { entry.note = "目录不可用或 Git 状态读取失败，请在本机检查。"; }
         entry.pwsh_sandbox ??= "disabled";
@@ -587,12 +611,14 @@ export class ToolBridge {
       return JSON.stringify({
         default_workspace: config.default_workspace ?? null,
         workspace_selection_note: config.default_workspace
-          ? "未指定项目时，dsh_inspect / dsh_explore / dsh_edit / dsh_build / dsh_pwsh / dsh_codegraph 省略 workspace 将默认使用 default_workspace；若用户在当前对话已选定某个工作区，本对话后续调用请显式传入该 workspace（或活跃 task_id），不要省略。"
+          ? "未指定项目时，dsh_inspect / dsh_explore / dsh_edit / dsh_build / dsh_git / dsh_pwsh / dsh_codegraph 省略 workspace 将默认使用 default_workspace；若用户在当前对话已选定某个工作区，本对话后续调用请显式传入该 workspace（或活跃 task_id），不要省略。"
           : "当前未配置 default_workspace；每次操作请显式传入 workspace（或在已有活跃任务时传入 task_id）。",
         capabilities: {
           dsh_explore: true,
           build_enabled: buildCfg.enabled,
           build_profiles: buildProfilesSummary,
+          git_enabled: gitCfg.enabled,
+          git_allow_push: gitCfg.allow_push,
           mcp_gateway_enabled: mcpCfg.enabled,
           mcp_allow_actions: mcpCfg.allow_actions,
           mcp_servers: Object.entries(mcpCfg.servers).filter(([, s]) => s.enabled).map(([name, s]) => ({
@@ -607,7 +633,8 @@ export class ToolBridge {
         ...(skillsCatalog ? { skills_catalog: skillsCatalog } : {}),
         isolation: settings,
         pwsh_access: pwsh,
-        ...(enabledTiers.length ? { pwsh_warning: `已开启远程命令执行（${enabledTiers.join(" / ")}）。Windows WRITE_RESTRICTED 沙盒仅限制写入，不限制读取当前账户其他文件与联网；且命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。${pwsh.read_only ? "注意：只读档开启命令仍具备本机账户读取与联网能力。" : ""}` } : {}),
+        pwsh_rw_sandbox: rwFullAccess ? "full_access" : "restricted",
+        ...(enabledTiers.length ? { pwsh_warning: `已开启远程命令执行（${enabledTiers.join(" / ")}${rwFullAccess && pwsh.read_write ? "，可写档完全权限 full_access" : ""}）。${rwFullAccess && pwsh.read_write ? "可写档命令以当前 Windows 账户完整权限运行（无低完整性与写入沙盒限制）；" : "Windows WRITE_RESTRICTED 沙盒仅限制写入，不限制读取当前账户其他文件与联网；"}命令自行产生的文件改动不在 dsh_edit 备份回滚范围内。${pwsh.read_only ? "注意：只读档开启命令仍具备本机账户读取与联网能力。" : ""}` } : {}),
         workspaces: entries.map(entry => ({
           ...entry,
           ...(typeof entry.workspace === "string" ? { build_profiles: findWorkspaceBuildProfiles(config, entry.workspace) } : {})
@@ -615,8 +642,7 @@ export class ToolBridge {
         tasks: visible.map(task => {
           const idle = Math.max(0, (now - (task.lastActiveAt ?? task.createdAt)) / 3_600_000);
           const enabled = workspacePwshEnabled(config, task.workspace), writable = workspaceAccess(config, task.workspace) === "read-write";
-          let sandbox = enabled ? "read-only" : "disabled";
-          if (enabled && writable && (task.mode === "worktree" || !task.git)) sandbox = "workspace-write";
+          const sandbox = enabled ? this.resolvePwshSandbox(config, writable ? "read-write" : "read-only", task.mode === "worktree" || !task.git) : "disabled";
           const boundary = pwshBoundary(sandbox);
           if (task.mode === "worktree") {
             const recoveryState = task.cleanupAction === "keep" ? "finishing_keep" : task.cleanupAction === "discard" ? "finishing_discard" : "ready";
@@ -837,8 +863,8 @@ export class ToolBridge {
           if (task && task.mode === "in-place") await assertRepoMatchesTask(task, workdir);
           const git = await probeGit(root);
           if (git.kind === "unknown") throw new BridgeError("GIT_STATE_UNKNOWN", "无法安全识别该目录的 Git 仓库状态，已拒绝执行 sandbox 构建。");
-          const sandboxMode: SandboxMode = access === "read-write" && (task?.mode === "worktree" || git.kind === "none" || git.kind === "unborn") ? "workspace-write" : "read-only";
-          if (task && access === "read-write" && (task.mode === "worktree" || !task.git)) {
+          const sandboxMode = this.resolvePwshSandbox(config, access, task?.mode === "worktree" || git.kind === "none" || git.kind === "unborn");
+          if (sandboxMode === "workspace-write" && task && access === "read-write" && (task.mode === "worktree" || !task.git)) {
             const handle = await this.manager.ensureHandle(task);
             return this.runPwshJob(handle.agent, workdir, { command, description, timeout_ms: timeoutMs, run_in_background: false });
           }
@@ -859,6 +885,30 @@ export class ToolBridge {
         ? `[构建目标：Worktree 隔离副本 | task_id=${task.id} | branch=${task.branch}]`
         : `[构建目标：主工作区${task ? ` | task_id=${task.id}` : ""}]`;
       return `${targetNote}\n${outcome.text}`;
+    }
+    if (name === "dsh_git") {
+      const args = z.object(toolShapes.dsh_git).strict().parse(raw);
+      const resolved = this.resolveToolWorkspace(config, args, {
+        requireWritable: args.action !== "status",
+        verifyTaskWorkspaceExists: true,
+        lockedDefaultRoot,
+        noteAudit
+      });
+      const task = resolved.task ?? (!args.task_id ? this.manager.reusable(resolved.root) : undefined);
+      if (task) this.manager.touch(task);
+      return runControlledGit({
+        config,
+        workspaceRoot: resolved.root,
+        ...(task ? { task } : {}),
+        action: args.action,
+        ...(args.files !== undefined ? { files: args.files } : {}),
+        stageAllTracked: args.stage_all_tracked,
+        ...(args.commit_message !== undefined ? { commitMessage: args.commit_message } : {}),
+        remote: args.remote,
+        pushAfterCommit: args.push_after_commit,
+        hasLiveJobs: () => this.manager.hasLiveJobs(resolved.root, task?.id),
+        signal: this.signal(gitCfg.timeout_ms + 2000)
+      });
     }
     if (name === "dsh_edit") {
       const args = z.object(toolShapes.dsh_edit).strict().parse(raw);
@@ -1098,10 +1148,11 @@ export class ToolBridge {
               if (!access) throw new BridgeError("WORKSPACE_DENIED", "构建工作目录尚未加入 config.yaml 的 allowed_workspaces。");
               if (!workspacePwshEnabled(config, policyPath)) throw new BridgeError("PWSH_DISABLED", "当前档位未开启 enable_pwsh，无法运行 sandbox 验证。");
               if (task.mode === "in-place") await assertRepoMatchesTask(task, workdir);
-              if (access === "read-write" && (task.mode === "worktree" || !task.git)) {
+              const sandboxMode = this.resolvePwshSandbox(config, access, task.mode === "worktree" || !task.git);
+              if (sandboxMode === "workspace-write" && access === "read-write" && (task.mode === "worktree" || !task.git)) {
                 return this.runPwshJob(handle.agent, workdir, { command, description, timeout_ms: timeoutMs, run_in_background: false });
               }
-              return this.runTemporaryPwsh(targetRoot, root, workdir, "read-only", { command, description, timeout_ms: timeoutMs, run_in_background: false });
+              return this.runTemporaryPwsh(targetRoot, root, workdir, sandboxMode, { command, description, timeout_ms: timeoutMs, run_in_background: false });
             }
           });
           if (!outcome.detached && !settledByCallback) {
@@ -1143,11 +1194,12 @@ export class ToolBridge {
         if (!access) throw new BridgeError("WORKSPACE_DENIED", "该工作区尚未加入 config.yaml 的 allowed_workspaces。");
         if (!workspacePwshEnabled(config, policyPath)) throw new BridgeError("PWSH_DISABLED", `当前工作区所在的 ${access === "read-write" ? "read_write" : "read_only"} 档位未开启 enable_pwsh。`);
         if (task.mode === "in-place") await assertRepoMatchesTask(task, workdir);
-        if (access === "read-write" && (task.mode === "worktree" || !task.git)) {
+        const taskSandbox = this.resolvePwshSandbox(config, access, task.mode === "worktree" || !task.git);
+        if (taskSandbox === "workspace-write" && access === "read-write" && (task.mode === "worktree" || !task.git)) {
           const handle = await this.manager.ensureHandle(task);
           return (await this.runPwshJob(handle.agent, workdir, args)).text;
         }
-        return (await this.runTemporaryPwsh(baseDir, task.workspace, workdir, "read-only", args)).text;
+        return (await this.runTemporaryPwsh(baseDir, task.workspace, workdir, taskSandbox, args)).text;
       }
       const workdir = assertFileAllowed(root, args.workdir_rel || ".", config, true);
       if (!fs.statSync(workdir).isDirectory()) throw new BridgeError("WORKDIR_INVALID", "命令工作目录必须是目录。");
@@ -1156,7 +1208,7 @@ export class ToolBridge {
       if (!workspacePwshEnabled(config, workdir)) throw new BridgeError("PWSH_DISABLED", `当前工作区所在的 ${access === "read-write" ? "read_write" : "read_only"} 档位未开启 enable_pwsh。`);
       const git = await probeGit(root);
       if (git.kind === "unknown") throw new BridgeError("GIT_STATE_UNKNOWN", "无法安全识别该目录的 Git 仓库状态，已拒绝执行命令。");
-      const sandboxMode: SandboxMode = access === "read-write" && (git.kind === "none" || git.kind === "unborn") ? "workspace-write" : "read-only";
+      const sandboxMode = this.resolvePwshSandbox(config, access, git.kind === "none" || git.kind === "unborn");
       return (await this.runTemporaryPwsh(root, root, workdir, sandboxMode, args)).text;
     }
     if (name === "dsh_job") {

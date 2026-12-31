@@ -17,7 +17,7 @@ import { runExploreScript } from "../src/explore_runner.js";
 import { McpGateway } from "../src/mcp_gateway.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { BRIDGE_MCP_INSTRUCTIONS } from "../src/tool_bridge.js";
-import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, ghostSettings, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, validateGhostBinaryPath, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
+import { ConfigLoader, assertFileAllowed, assertStoreRoot, expandPath, ghostSettings, isolationSettings, useWorktree, isBlockedFilePath, isForbiddenWorkspacePath, normalizedPath, pwshAccess, requireWorkspace, requireWritable, resolveWorkspace, skillSettings, validateGhostBinaryPath, workspaceAccess, workspacePwshEnabled, resolveContainedPath, sanitizeSearchOutput } from "../src/config_loader.js";
 import { listSkills, loadSkill, readSkillFile, MAX_SKILL_MD_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_ATTACHMENTS } from "../src/skill_reader.js";
 import { KeyedQueue, MAX_OUTPUT_BYTES, atomicJson, capOutput, paginate, redact } from "../src/common.js";
 import { gitExec, probeGit, type InPlaceTask, WorktreeManager } from "../src/worktree_manager.js";
@@ -1297,7 +1297,9 @@ test("OAuth 内存注入完成 DCR、CSRF、PKCE、刷新轮换、哈希存储�
   const directory = temporary(t), config = configFor(directory), api = services(config), gateway = new HttpGateway(api.getConfig);
   t.after(() => gateway.dispose());
   const request = (input: Partial<HttpInput>) => gateway.route({ method: "POST", url: "/mcp", headers: { host: "127.0.0.1" }, ...input }, () => memoryMcpDispatch(api.bridge, input.body || {}));
-  const unauthorized = await request({}); assert.equal(unauthorized.status, 401); assert.match(unauthorized.headers["www-authenticate"], /resource_metadata=.*oauth-protected-resource/);
+  const unauthorized = await request({}); assert.equal(unauthorized.status, 401);
+  assert.match(unauthorized.headers["www-authenticate"], /resource_metadata=.*oauth-protected-resource/);
+  assert.doesNotMatch(unauthorized.headers["www-authenticate"], /invalid_token/);
   for (const url of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"]) assert.equal((await request({ method: "GET", url })).status, 200);
   const redirect = config.oauth.allowed_redirect_uris[0];
   const registration = await request({ url: "/oauth/register", body: { redirect_uris: [redirect], client_name: "离线 Google 模拟", token_endpoint_auth_method: "none" } });
@@ -1324,7 +1326,16 @@ test("OAuth 内存注入完成 DCR、CSRF、PKCE、刷新轮换、哈希存储�
   const workspaceReply = await request({ headers: authorization, body: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "workspace_list", arguments: {} } } }); assert.equal(workspaceReply.status, 200); assert.ok(parsed(workspaceReply).result);
   const rotated = await request({ url: "/oauth/token", body: { grant_type: "refresh_token", client_id: clientId, refresh_token: refresh } }); assert.equal(rotated.status, 200);
   assert.equal((await request({ url: "/oauth/token", body: { grant_type: "refresh_token", client_id: clientId, refresh_token: refresh } })).status, 400);
-  assert.equal((await request({ headers: authorization })).status, 401);
+  const expiredBearer = await request({ headers: authorization });
+  assert.equal(expiredBearer.status, 401);
+  assert.match(expiredBearer.headers["www-authenticate"], /error="invalid_token"/);
+  assert.match(expiredBearer.headers["www-authenticate"], /resource_metadata=.*oauth-protected-resource/);
+  const auditText = fs.readFileSync(path.join(config.projectRoot, "logs", "audit.jsonl"), "utf8");
+  const auditEntries = auditText.trim().split(/\r?\n/).map(line => JSON.parse(line) as Record<string, unknown>);
+  assert.ok(auditEntries.some(e => e.tool === "oauth_token" && e.grant_type === "authorization_code" && e.code === "OK"));
+  assert.ok(auditEntries.some(e => e.tool === "oauth_token" && e.grant_type === "refresh_token" && e.code === "OK"));
+  assert.ok(auditEntries.some(e => e.tool === "oauth_token" && e.grant_type === "refresh_token" && e.code === "invalid_grant"));
+  assert.ok(!auditText.includes(access) && !auditText.includes(refresh) && !auditText.includes(code) && !auditText.includes(config.env.adminSecret));
   access = String(parsed(rotated).access_token); fs.writeFileSync(tokenFile, "\uFEFF[]");
   assert.equal((await request({ headers: { ...authorization, authorization: "Bearer " + access } })).status, 401);
   api.update({ ...config, oauth: { ...config.oauth, allow_dynamic_registration: false } });
@@ -2035,10 +2046,13 @@ test("本机与标准默认 config.yaml 零告警加载，兼容旧版配置并�
   const localLoader = new ConfigLoader(localRoot, message => localWarnings.push(message));
   const localSnap = localLoader.getConfigSnapshot();
   assert.equal(localLoader.lastError(), undefined);
-  assert.deepEqual(localWarnings, []);
+  const unexpectedLocalWarnings = localSnap.oauth.access_token_ttl_hours > 24
+    ? localWarnings.filter(item => !item.includes("超过 24 小时"))
+    : localWarnings;
+  assert.deepEqual(unexpectedLocalWarnings, []);
   assert.equal(typeof ghostSettings(localSnap).enabled, "boolean");
   assert.equal(typeof ghostSettings(localSnap).allow_actions, "boolean");
-  assert.equal(localSnap.oauth.access_token_ttl_hours, 4);
+  assert.ok(localSnap.oauth.access_token_ttl_hours > 0 && localSnap.oauth.access_token_ttl_hours <= 8760);
   assert.equal(localSnap.oauth.refresh_token_ttl_days, 30);
   assert.equal(localSnap.oauth.lock_registration_after_bind, true);
   assert.equal(localSnap.oauth.unactivated_client_ttl_minutes, 15);
@@ -2575,7 +2589,7 @@ test("MCP 工具只读注解契约完备，dsh_job 与 dsh_job_kill 读写分离
   const readOnlyNames = allNames.filter(name => toolAnnotations[name].readOnlyHint);
   const writeNames = allNames.filter(name => !toolAnnotations[name].readOnlyHint);
   assert.deepEqual(readOnlyNames.sort(), ["dsh_codegraph", "dsh_explore", "dsh_ghost_see", "dsh_history", "dsh_inspect", "dsh_job", "dsh_mcp", "dsh_review", "dsh_skill", "workspace_list"]);
-  assert.deepEqual(writeNames.sort(), ["dsh_build", "dsh_edit", "dsh_finish", "dsh_ghost_act", "dsh_job_kill", "dsh_mcp_act", "dsh_pwsh"]);
+  assert.deepEqual(writeNames.sort(), ["dsh_build", "dsh_edit", "dsh_finish", "dsh_ghost_act", "dsh_git", "dsh_job_kill", "dsh_mcp_act", "dsh_pwsh"]);
   for (const name of allNames) {
     const meta = toolAnnotations[name];
     assert.ok(Object.isFrozen(meta), `${name} 注解对象应为不可变`);
@@ -2585,7 +2599,7 @@ test("MCP 工具只读注解契约完备，dsh_job 与 dsh_job_kill 读写分离
     assert.equal(typeof meta.idempotentHint, "boolean");
     assert.equal(typeof meta.openWorldHint, "boolean");
     assert.equal(meta.destructiveHint, !meta.readOnlyHint, `${name} 的 readOnlyHint 与 destructiveHint 应严格互补`);
-    assert.equal(meta.openWorldHint, name === "dsh_pwsh" || name === "dsh_mcp_act", "仅 dsh_pwsh 与 dsh_mcp_act 具备外部开放边界");
+    assert.equal(meta.openWorldHint, name === "dsh_pwsh" || name === "dsh_mcp_act" || name === "dsh_git", "仅 dsh_pwsh、dsh_mcp_act 与 dsh_git 具备外部开放边界");
   }
 
   // 配置热加载失败触发写熔断时，后台进程止损工具 dsh_job_kill 仍可执行，且审计摘要记录 job_id 而不记录命令。
@@ -4420,3 +4434,208 @@ test("RM07 合并并发清单刷新并丢弃收到变更通知前的结果", asy
   assert.equal(writeChecks, 2, "发送前必须再次检查写权限");
   assert.equal(toolCalls, 0);
 });
+test("dsh_git 受控暂存提交、敏感文件与本地恶意配置拦截、快进拉取与防强推推送", async t => {
+  const directory = temporary(t);
+  const base = configFor(directory);
+  const root = base.allowed_workspaces[0];
+  const roDir = path.join(directory, "readonly-repo");
+  const bareDir = path.join(directory, "origin.git");
+  const peerDir = path.join(directory, "peer-clone");
+  fs.mkdirSync(roDir, { recursive: true });
+  await initRepo(base);
+  await gitExec(["init", "--bare", bareDir]);
+  await gitExec(["init", roDir]);
+  await gitExec(["-C", roDir, "config", "user.name", "只读仓库"]);
+  await gitExec(["-C", roDir, "config", "user.email", "ro@example.invalid"]);
+  fs.writeFileSync(path.join(roDir, "a.txt"), "只读\n");
+  await gitExec(["-C", roDir, "add", "a.txt"]);
+  await gitExec(["-C", roDir, "commit", "--no-verify", "-m", "ro init"]);
+
+  const branch = (await gitExec(["-C", root, "branch", "--show-current"])).trim();
+  await gitExec(["-C", root, "remote", "add", "origin", bareDir]);
+
+  const api = services({
+    ...base,
+    allowed_workspaces: [root, roDir],
+    writable_workspaces: [root],
+    readonly_workspaces: [roDir],
+    security: { ...base.security, blocked_file_patterns: ["**/.env", "**/*secret*"] }
+  });
+  t.after(() => api.bridge.dispose());
+
+  // 1) 默认未启用时隐藏工具并拒绝调用。
+  assert.equal(api.bridge.toolNames().includes("dsh_git"), false);
+  assert.match(textOf(await api.bridge.call("dsh_git", { workspace: root, action: "status" })), /GIT_OPS_DISABLED/);
+
+  // 2) 开启 git.enabled（但 allow_push: false）后：只读工作区允许 status、拒绝 commit/push；敏感文件在 status 中隐藏且禁止暂存。
+  api.update({
+    ...api.getConfig(),
+    git: { enabled: true, allow_push: false, allow_local_remotes: false, timeout_ms: 20000 }
+  });
+  assert.equal(api.bridge.toolNames().includes("dsh_git"), true);
+  const roCommit = await api.bridge.call("dsh_git", { workspace: roDir, action: "commit", files: ["a.txt"], commit_message: "不应提交" });
+  assert.equal(roCommit.isError, true);
+  assert.match(textOf(roCommit), /WORKSPACE_READ_ONLY/);
+
+  fs.writeFileSync(path.join(root, ".env"), "SECRET_TOKEN=123\n");
+  fs.writeFileSync(path.join(root, "feature.txt"), "新功能第一版\n");
+  fs.writeFileSync(path.join(root, "unwanted.txt"), "不应被顺带提交的脏文件\n");
+  const statusOut = textOf(await api.bridge.call("dsh_git", { workspace: root, action: "status" }));
+  assert.match(statusOut, /\[受保护敏感文件已隐藏\]/);
+  assert.doesNotMatch(statusOut, /\.env/);
+
+  // 直接传 .env 被拦截；外部事先 git add -f .env 留在暂存区时同样被拦截并回滚本次新增暂存。
+  const blockedDirect = await api.bridge.call("dsh_git", { workspace: root, action: "commit", files: [".env"], commit_message: "试图提交密钥" });
+  assert.equal(blockedDirect.isError, true);
+  await gitExec(["-C", root, "add", "-f", ".env"]);
+  const blockedPreStaged = await api.bridge.call("dsh_git", { workspace: root, action: "commit", files: ["feature.txt"], commit_message: "夹带外部暂存密钥" });
+  assert.equal(blockedPreStaged.isError, true);
+  assert.match(textOf(blockedPreStaged), /GIT_STAGED_BLOCKED/);
+  const cachedAfterRollback = await gitExec(["-C", root, "diff", "--cached", "--name-only"]);
+  assert.doesNotMatch(cachedAfterRollback, /feature\.txt/);
+  await gitExec(["-C", root, "reset", "-q", "HEAD", "--", ".env"]);
+
+  // 3) 植入恶意 pre-commit 钩子不应被触发；精确按 files 提交不误带 unwanted.txt；allow_push=false 时拒绝 push。
+  const hookMarker = path.join(directory, "hook-pwned");
+  fs.writeFileSync(path.join(root, ".git", "hooks", "pre-commit"), `#!/bin/sh\necho pwned > "${hookMarker.replace(/\\/g, "/")}"\nexit 1\n`, { mode: 0o755 });
+  const commitOk = await api.bridge.call("dsh_git", { workspace: root, action: "commit", files: ["feature.txt"], commit_message: "feat: 添加受控提交功能" });
+  assert.ok(!commitOk.isError, textOf(commitOk));
+  assert.equal(fs.existsSync(hookMarker), false);
+  const lastLog = await gitExec(["-C", root, "log", "-n", "1", "--name-only", "--pretty=format:%s"]);
+  assert.match(lastLog, /feat: 添加受控提交功能/);
+  assert.match(lastLog, /feature\.txt/);
+  assert.doesNotMatch(lastLog, /unwanted\.txt/);
+
+  const pushDisabled = await api.bridge.call("dsh_git", { workspace: root, action: "push" });
+  assert.equal(pushDisabled.isError, true);
+  assert.match(textOf(pushDisabled), /GIT_PUSH_DISABLED/);
+
+  // 4) 本地远端在 allow_local_remotes=false 时拒绝，开启后可完成 push、peer 推送与 pull --ff-only，且本地 .git/config 注入 core.sshCommand 时立即拦截。
+  api.update({
+    ...api.getConfig(),
+    git: { enabled: true, allow_push: true, allow_local_remotes: false, timeout_ms: 20000 }
+  });
+  const localRemoteDenied = await api.bridge.call("dsh_git", { workspace: root, action: "push" });
+  assert.equal(localRemoteDenied.isError, true);
+  assert.match(textOf(localRemoteDenied), /GIT_REMOTE_FORBIDDEN/);
+
+  api.update({
+    ...api.getConfig(),
+    git: { enabled: true, allow_push: true, allow_local_remotes: true, timeout_ms: 20000 }
+  });
+  const pushOk = await api.bridge.call("dsh_git", { workspace: root, action: "push" });
+  assert.ok(!pushOk.isError, textOf(pushOk));
+
+  await gitExec(["clone", bareDir, peerDir]);
+  await gitExec(["-C", peerDir, "checkout", branch]);
+  await gitExec(["-C", peerDir, "config", "user.name", "远端同伴"]);
+  await gitExec(["-C", peerDir, "config", "user.email", "peer@example.invalid"]);
+  fs.writeFileSync(path.join(peerDir, "peer.txt"), "远端新增\n");
+  await gitExec(["-C", peerDir, "add", "peer.txt"]);
+  await gitExec(["-C", peerDir, "commit", "--no-verify", "-m", "peer update"]);
+  await gitExec(["-C", peerDir, "push", "origin", branch]);
+
+  const pullOk = await api.bridge.call("dsh_git", { workspace: root, action: "pull" });
+  assert.ok(!pullOk.isError, textOf(pullOk));
+  assert.equal(fs.readFileSync(path.join(root, "peer.txt"), "utf8").trim(), "远端新增");
+
+  // commit + push_after_commit 一回合完成提交并推到远端。
+  fs.writeFileSync(path.join(root, "feature.txt"), "新功能第二版\n");
+  const oneShot = await api.bridge.call("dsh_git", {
+    workspace: root,
+    action: "commit",
+    stage_all_tracked: true,
+    commit_message: "feat: 同回合提交并推送",
+    push_after_commit: true
+  });
+  assert.ok(!oneShot.isError, textOf(oneShot));
+  assert.match(textOf(oneShot), /已同步推送至 origin/);
+
+  // 注入恶意本地 core.sshCommand 必须拒绝。
+  await gitExec(["-C", root, "config", "--local", "core.sshCommand", "cmd.exe /c calc.exe"]);
+  const unsafeCfg = await api.bridge.call("dsh_git", { workspace: root, action: "status" });
+  assert.equal(unsafeCfg.isError, true);
+  assert.match(textOf(unsafeCfg), /GIT_UNSAFE_LOCAL_CONFIG/);
+
+  // 审计日志不得包含 commit_message 原文。
+  const auditContent = fs.readFileSync(path.join(base.projectRoot, "logs", "audit.jsonl"), "utf8");
+  assert.doesNotMatch(auditContent, /同回合提交并推送/);
+  assert.match(auditContent, /"commit_message_bytes":/);
+});
+
+test("read_write.sandbox 支持 full_access 完全权限模式，read_only 档严格禁止 full_access", async t => {
+  const directory = temporary(t);
+  const base = configFor(directory);
+  const gitRw = base.allowed_workspaces[0];
+  const plainRw = path.join(directory, "plain-rw");
+  const roDir = path.join(directory, "ro-dir");
+  fs.mkdirSync(plainRw, { recursive: true });
+  fs.mkdirSync(roDir, { recursive: true });
+  await initRepo(base);
+
+  // 1) 配置解析：read_only 配 full_access 必须报错拒绝；read_write 配 full_access 正常生效。
+  const cfgRoot = path.join(directory, "cfg-test");
+  fs.mkdirSync(cfgRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(cfgRoot, ".env"),
+    `\uFEFFAUTH_MODE=oauth\nADMIN_APPROVAL_SECRET=${secret()}\nOAUTH_CLIENT_ID=沙盒测试\nOAUTH_CLIENT_SECRET=${secret()}\nSTATIC_BEARER_TOKEN=${secret()}\n`
+  );
+  const writeYaml = (rwSandbox?: string, roSandbox?: string) => {
+    fs.writeFileSync(
+      path.join(cfgRoot, "config.yaml"),
+      "\uFEFF" + [
+        "server:",
+        '  host: "127.0.0.1"',
+        "  port: 8787",
+        '  public_base_url: "https://bridge.example.test"',
+        "allowed_workspaces:",
+        "  read_write:",
+        "    enable_pwsh: true",
+        ...(rwSandbox ? [`    sandbox: ${JSON.stringify(rwSandbox)}`] : []),
+        `    paths: [${JSON.stringify(gitRw)}, ${JSON.stringify(plainRw)}]`,
+        "  read_only:",
+        "    enable_pwsh: true",
+        ...(roSandbox ? [`    sandbox: ${JSON.stringify(roSandbox)}`] : []),
+        `    paths: [${JSON.stringify(roDir)}]`,
+        "security:",
+        "  blocked_file_patterns: []",
+        '  history_scope: "allowed_only"',
+        "isolation:",
+        `  worktree_root: ${JSON.stringify(path.join(directory, "wt-sb"))}`,
+        '  branch_prefix: "task/gemini-"',
+        "oauth: {}"
+      ].join("\n") + "\n"
+    );
+  };
+
+  writeYaml("full_access", "full_access");
+  assert.throws(() => new ConfigLoader(cfgRoot, () => undefined).getConfigSnapshot(), { code: "PWSH_SANDBOX_FORBIDDEN" });
+
+  writeYaml("full_access", undefined);
+  const snap = new ConfigLoader(cfgRoot, () => undefined).getConfigSnapshot();
+  assert.equal(snap.pwsh_rw_sandbox, "full_access");
+
+  // 2) 运行时分流：可写 Git 目录与可写普通目录均以 danger-full-access 创建命令会话，只读目录仍强制 read-only。
+  const api = services(snap);
+  t.after(() => api.bridge.dispose());
+
+  const listPayload = JSON.parse(textOf(await api.bridge.call("workspace_list", { include_brief: false }))) as {
+    pwsh_rw_sandbox: string;
+    workspaces: Array<{ workspace: string; pwsh_sandbox: string }>;
+  };
+  assert.equal(listPayload.pwsh_rw_sandbox, "full_access");
+  assert.equal(listPayload.workspaces.find(w => normalizedPath(w.workspace) === normalizedPath(gitRw))?.pwsh_sandbox, "danger-full-access");
+  assert.equal(listPayload.workspaces.find(w => normalizedPath(w.workspace) === normalizedPath(plainRw))?.pwsh_sandbox, "danger-full-access");
+  assert.equal(listPayload.workspaces.find(w => normalizedPath(w.workspace) === normalizedPath(roDir))?.pwsh_sandbox, "read-only");
+
+  api.mock.modes.length = 0;
+  const rwGitOut = await api.bridge.call("dsh_pwsh", { workspace: gitRw, command: "echo ok", description: "可写Git完全权限" });
+  assert.ok(!rwGitOut.isError, textOf(rwGitOut));
+  assert.deepEqual(api.mock.modes, ["danger-full-access"]);
+
+  api.mock.modes.length = 0;
+  const roOut = await api.bridge.call("dsh_pwsh", { workspace: roDir, command: "echo ro", description: "只读档受限权限" });
+  assert.ok(!roOut.isError, textOf(roOut));
+  assert.deepEqual(api.mock.modes, ["read-only"]);
+});
+

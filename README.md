@@ -104,13 +104,13 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
    ```
    点击“下一步” → 勾选风险知情框点“关联” → 在 Google 账号关联页点“同意并继续”。
 3. 浏览器会自动弹出本机中文授权确认页（“允许 Gemini 访问本机桥接？”）：打开本机 `.env` 文件，复制 `ADMIN_APPROVAL_SECRET=` 后面的 64 位字符粘贴进去，点击 **确认授权** 即可自动跳回完成绑定！
-4. **开启只读工具静默免弹窗**。在连接器网页设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）选择 **“始终允许（Always allow）”**。已启用且声明 `readOnlyHint: true` 的工具即可静默执行，全部开启时最多 10 个。触发 `dsh_edit`、`dsh_build`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill`、`dsh_mcp_act` 或 `dsh_ghost_act` 时，**在聊天确认卡片只点“允许一次（Allow once）”**，以免 Gemini 将网页设置退回“每次询问”。升级工具 Schema 或启用 Ghost 后，若 Gemini 仍使用旧工具列表，请移除旧连接，检查 `https://myaccount.google.com/linkedapps` 中的同名残留记录，本机启用注册锁时使用 `npm run clients:revoke -- --all` 解锁，再重新关联以刷新工具缓存。
+4. **开启只读工具静默免弹窗**。在连接器网页设置详情页（`https://gemini.google.com/customize/connectors` 或桌面端“自定义 → 关联应用”详情页）选择 **“始终允许（Always allow）”**。已启用且声明 `readOnlyHint: true` 的工具即可静默执行，全部开启时最多 10 个。触发 `dsh_edit`、`dsh_build`、`dsh_git`、`dsh_finish`、`dsh_pwsh`、`dsh_job_kill`、`dsh_mcp_act` 或 `dsh_ghost_act` 时，**在聊天确认卡片只点“允许一次（Allow once）”**，以免 Gemini 将网页设置退回“每次询问”。升级工具 Schema 或启用 Ghost 后，若 Gemini 仍使用旧工具列表，请移除旧连接，检查 `https://myaccount.google.com/linkedapps` 中的同名残留记录，本机启用注册锁时使用 `npm run clients:revoke -- --all` 解锁，再重新关联以刷新工具缓存。
 
 ---
 
 ## 暴露的 MCP 工具一览
 
-默认暴露 **9 个基础工具**，包含 7 个只读免弹窗工具和 2 个需确认的写工具。开启 `build.enabled` 增加 `dsh_build`（以及 `dsh_job` / `dsh_job_kill`）；任一档开启 `enable_pwsh` 增加 `dsh_pwsh`（以及 `dsh_job` / `dsh_job_kill`）；开启 `mcp_gateway.enabled` 增加只读 `dsh_mcp`，再开启 `mcp_gateway.allow_actions` 增加需确认 `dsh_mcp_act`；开启 `ghost.enabled` 增加只读 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认 `dsh_ghost_act`。全部开启时最多暴露 **17 个工具**（**10 个只读免弹窗、7 个写操作需确认**）。关闭 `skills.enabled` 会隐藏 `dsh_skill`。
+默认暴露 **9 个基础工具**，包含 7 个只读免弹窗工具和 2 个需确认的写工具。开启 `build.enabled` 增加 `dsh_build`（以及 `dsh_job` / `dsh_job_kill`）；开启 `git.enabled` 增加受控 `dsh_git`；任一档开启 `enable_pwsh` 增加 `dsh_pwsh`（以及 `dsh_job` / `dsh_job_kill`）；开启 `mcp_gateway.enabled` 增加只读 `dsh_mcp`，再开启 `mcp_gateway.allow_actions` 增加需确认 `dsh_mcp_act`；开启 `ghost.enabled` 增加只读 `dsh_ghost_see`，再开启 `ghost.allow_actions` 增加需确认 `dsh_ghost_act`。全部开启时最多暴露 **18 个工具**（**10 个只读免弹窗、8 个写操作需确认**）。关闭 `skills.enabled` 会隐藏 `dsh_skill`。
 
 | 工具名 | 默认启用 | 只读免确认 (`readOnlyHint`) | 说明 |
 | --- | --- | --- | --- |
@@ -120,6 +120,7 @@ curl.exe -i --max-time 45 https://<你的机器名>.<你的tailnet>.ts.net/.well
 | `dsh_explore` | 是 | 是 | 在受限只读 `node:vm` 沙盒内执行多跳探索脚本（仅注入 `glob`/`grep`/`read`/`codegraph`/`skill`/`log`，无 Node I/O 与网络），单次静默往返完成多步检索与阅读 |
 | `dsh_edit` | 是 | 否 | 支持 `ops`（`edit`/`write`/`delete`）或 Codex 风格多文件 4 级模糊 `patch`（二选一，全量零写入预检并保留 BOM/CRLF）；可选传 `verify_profile`/`verify_step` 在编辑成功后同回合触发构建并返回诊断 |
 | `dsh_build` | 否 | 否 | 按 `config.yaml` 预置固定 `argv` 配方（无 Shell）执行 `configure`/`build`/`test`/`clean`；默认原地增量构建，剔除桥接密钥并提炼 MSVC/CMake/GCC/TS 错误与输出尾部（`build.enabled: true` 时暴露） |
+| `dsh_git` | 否 | 否 | 无 Shell 受控执行可写 Git 仓库的 `status`、`commit`（支持 `push_after_commit` 同回合推送）、`pull --ff-only` 与常规 `push`；自动拦截敏感文件暂存、禁用 `hooks`/`fsmonitor` 并硬性封死强推（`git.enabled: true` 时暴露） |
 | `dsh_review` | 是 | 是 | 分页审阅逐文件差异、任务验证状态、删除与外部改动 |
 | `dsh_finish` | 是 | 否 | 原地 `keep` 清理双备份并保留改动，`discard` 无冲突逐字节恢复；Worktree `keep` 自动排除未在初始提交跟踪的构建产物目录 |
 | `dsh_history` | 是 | 是 | 只读列出或按 96KB 分页读取本机 `~/.dsh/sessions` 历史对话 |

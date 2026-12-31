@@ -12,6 +12,10 @@ export async function apply(ctx: DshContext, _pluginConfig?: Record<string, unkn
   assertRuntimeCompatibility(ctx);
   const loader = new ConfigLoader();
   const config = loader.getConfigSnapshot();
+  // ConfigLoader 直接从磁盘 .env 读取凭据；剥离启动器可能注入 process.env 的本机密钥，防止子进程命令读取泄露。
+  for (const key of ["ADMIN_APPROVAL_SECRET", "OAUTH_CLIENT_SECRET", "OAUTH_CLIENT_ID", "STATIC_BEARER_TOKEN"]) {
+    delete process.env[key];
+  }
   const detachController = ctx.jobs.attachController("gemini-bridge");
   const manager = new WorktreeManager(ctx, path.join(config.projectRoot, "data", "tasks.json"));
   const bridge = new ToolBridge(ctx, manager, loader.getConfigSnapshot, loader.lastError);

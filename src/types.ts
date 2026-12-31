@@ -1,4 +1,5 @@
-﻿export type SandboxMode = "read-only" | "workspace-write";
+﻿export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+export type PwshSandboxPolicy = "restricted" | "full_access";
 export type WorkspaceAccess = "read-only" | "read-write";
 export interface PwshAccess {
   readonly read_write: boolean;
@@ -130,6 +131,12 @@ export interface BuildSettings {
   readonly profiles: Readonly<Record<string, BuildProfileConfig>>;
   readonly workspace_profiles: Readonly<Record<string, readonly string[]>>;
 }
+export interface GitSettings {
+  readonly enabled: boolean;
+  readonly allow_push: boolean;
+  readonly allow_local_remotes: boolean;
+  readonly timeout_ms: number;
+}
 export interface McpServerConfig {
   readonly enabled: boolean;
   readonly transport: "stdio" | "streamable-http";
@@ -161,6 +168,7 @@ export interface BridgeConfig {
   readonly skills?: SkillSettings;
   readonly ghost?: GhostSettings;
   readonly build?: BuildSettings;
+  readonly git?: GitSettings;
   readonly mcp_gateway?: McpGatewaySettings;
   readonly projectRoot: string;
   readonly configPath: string;
@@ -170,6 +178,7 @@ export interface BridgeConfig {
   readonly readonly_workspaces?: readonly string[];
   readonly default_workspace?: string;
   readonly pwsh_access?: PwshAccess;
+  readonly pwsh_rw_sandbox?: PwshSandboxPolicy;
   readonly security: Readonly<{
     blocked_file_patterns: readonly string[];
     history_scope: "allowed_only" | "all";

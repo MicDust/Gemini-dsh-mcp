@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
-import { DEFAULT_REDIRECT_URI_PATTERNS, OAuthCore, bearerExposureDenied, requestOriginAllowed } from "./oauth_core.mjs";
+import { DEFAULT_REDIRECT_URI_PATTERNS, OAuthCore, bearerExposureDenied, buildBearerChallenge, requestOriginAllowed } from "./oauth_core.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const envPath = path.join(projectRoot, ".env");
@@ -97,7 +97,7 @@ const server = http.createServer(async (request, response) => {
     }
     const bearer = /^Bearer (.+)$/i.exec(headers.authorization || "")?.[1] || "";
     const valid = authMode === "oauth" ? oauth.authorizeBearer(headers.authorization) : timingSafeEqual(createHash("sha256").update(bearer).digest(), createHash("sha256").update(env.STATIC_BEARER_TOKEN).digest());
-    if (!valid) { send(response, 401, { error: "请先完成授权。" }, { "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"` }); return; }
+    if (!valid) { send(response, 401, { error: "请先完成授权。" }, { "www-authenticate": buildBearerChallenge(baseUrl, headers.authorization) }); return; }
     if (request.method !== "POST") { send(response, 405, { error: "探针仅接受 POST。" }, { allow: "POST" }); return; }
     const body = await bodyOf(request), id = body.id ?? null;
     const result = value => send(response, 200, { jsonrpc: "2.0", id, result: value });

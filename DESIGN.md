@@ -19,7 +19,7 @@
 | **写代码安全** | 笼统创建分支或子进程黑盒写入 | 默认原地直改 + 逐文件备份回滚 + Git 私有快照审阅；可选 Worktree；原地任务自动复用、过期自动保留清理 |
 | **命令执行边界** | 误以为沙盒能防一切读取 | 如实对齐 Windows `WRITE_RESTRICTED` 物理边界：**默认关闭远程命令执行（`enable_pwsh: false`）**，按需分档开启 |
 | **历史会话互通** | 不支持 | 因补丁已禁用 `session-persistence-jsonl`，`HistoryReader` 原生直读文件系统并逐帧解码 `v0~v4+` 的 `.jsonl` 与多帧 `.jsonl.zstd`（使用 Node 24 内置 `zlib.zstdDecompressSync`） |
-| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | 默认 9 个基础工具（全部开启最多 17 个）。首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
+| **Gemini 交互体验** | 必须先手动开任务、单文件逐次往返 | 默认 9 个基础工具（全部开启最多 18 个）。首次编辑自动分流并返回 task_id，最多十六项操作、96KB 分页 |
 
 ---
 
@@ -171,9 +171,9 @@ ghost:
 
 ### 4.2 命令执行（`pwsh`）的分档安全控制
 由于 Windows 自带 `WRITE_RESTRICTED` 沙盒不限制读取磁盘其他文件与联网，命令执行在 `allowed_workspaces.read_write` 与 `allowed_workspaces.read_only` 两档内各自通过 `enable_pwsh` 精细控制（任一档位为 `true` 时向 MCP 注册 `dsh_pwsh`、`dsh_job` 与 `dsh_job_kill`）：
-- **两档全关（`enable_pwsh: false`）**：默认注册 9 个基础工具（全部开启最多 17 个，`skills.enabled` 关闭后减少 1 个）。Ghost 桌面观察与操作使用独立开关。
-- **`read_write.enable_pwsh: true`**：Worktree 副本、普通/无提交可写目录用 `workspace-write`；Git 原地任务（含 inside）无论是否传 task_id，一律另建临时 Agent 用 `read-only`，防止写入真实 `.git/hooks` 与 `.git/config`。
-- **`read_only.enable_pwsh: true`**：允许对只读档目录免建任务直接传 `workspace` 运行查看或诊断命令，全程强制使用 `read-only`（Windows `WRITE_RESTRICTED`）沙盒；已有任务热切回只读档后执行命令也会自动降级为只读沙盒。
+- **两档全关（`enable_pwsh: false`）**：默认注册 9 个基础工具（全部开启最多 18 个，`skills.enabled` 关闭后减少 1 个）。Ghost 桌面观察与操作、受控构建与受控 Git 使用独立开关。
+- **`read_write.enable_pwsh: true`**：默认（`sandbox: "restricted"`）Worktree 副本、普通/无提交可写目录用 `workspace-write`，Git 原地任务（含 inside）用 `read-only`；当显式配置 `read_write.sandbox: "full_access"` 时，可写工作区命令统一使用 `dsh` 原生 `danger-full-access` 完全权限模式（无 Windows 低完整性、数据盘 `WRITE_OWNER` ACL 或 `.NET` 命名管道沙盒拦截），同时 `plugin.ts` 在启动后自动从宿主 `process.env` 剥离桥接密钥。
+- **`read_only.enable_pwsh: true`**：允许对只读档目录免建任务直接传 `workspace` 运行查看或诊断命令，全程强制使用 `read-only`（Windows `WRITE_RESTRICTED`）沙盒（禁止在 `read_only` 档配置 `full_access`）；已有任务热切回只读档后执行命令也会自动降级为只读沙盒。
 - 如需进一步封死命令跨目录读取，可新建专用低权限 Windows 本地账户运行桥接服务并仅授予目标目录 NTFS 权限。
 
 ### 4.3 双向路径守卫与防逃逸细节
@@ -200,7 +200,7 @@ ghost:
 
 ## 5. MCP 工具契约
 
-默认 9 个基础工具（7 个只读、2 个需确认）。开启 `build.enabled` 增加 `dsh_build`（及 `dsh_job`/`dsh_job_kill`），任一档启用 `enable_pwsh` 增加 `dsh_pwsh`（及 `dsh_job`/`dsh_job_kill`），`mcp_gateway.enabled` 增加 `dsh_mcp`（加 `allow_actions` 增加 `dsh_mcp_act`），`ghost.enabled` 增加 `dsh_ghost_see`（加 `allow_actions` 增加 `dsh_ghost_act`）。全部开启时共 17 个工具，最多 10 个只读免弹窗、7 个写操作需确认。
+默认 9 个基础工具（7 个只读、2 个需确认）。开启 `build.enabled` 增加 `dsh_build`（及 `dsh_job`/`dsh_job_kill`），开启 `git.enabled` 增加 `dsh_git`，任一档启用 `enable_pwsh` 增加 `dsh_pwsh`（及 `dsh_job`/`dsh_job_kill`），`mcp_gateway.enabled` 增加 `dsh_mcp`（加 `allow_actions` 增加 `dsh_mcp_act`），`ghost.enabled` 增加 `dsh_ghost_see`（加 `allow_actions` 增加 `dsh_ghost_act`）。全部开启时共 18 个工具，最多 10 个只读免弹窗、8 个写操作需确认。
 
 ### 5.1 面向 `dsh 0.3.0-rc.4` 的核心升级（2026-12-22）
 - 宿主接口全面迁移至 `dsh 0.3.0-rc.4`：`ctx.tools.execute` 使用 `ToolBatchInput` / `ToolBatchResult`（`JSON.stringify(args)` 批量派发，支持并发 `dsh_inspect`）；`ctx.jobs.*` 的 `caller` 使用 `agent.id` 字符串，`read` 使用分块 `JobRead.chunks`；`config/bridge.patch.yml` 显式启用 `fs-observation-policy` 与 `tool-registry-native`，禁用 `tool-registry-ptc`、`llm-deepseek-account`、`web-deepseek-api`。
@@ -210,7 +210,7 @@ ghost:
 
 每个工具声明 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint`。只读观察与后台轮询声明 `readOnlyHint: true, destructiveHint: false`，修改、收尾、命令、进程终止和桌面操作声明 `readOnlyHint: false, destructiveHint: true`。文本响应上限为 96KB，Ghost 截图独立按解码后的字节数和张数限制。工具 Schema 变更后需重新绑定 Gemini 以刷新缓存，聊天写操作卡片只点“允许一次”。
 
-### 核心工具（默认 9 个，全部开启最多 17 个，skills.enabled 可隐藏技能工具）
+### 核心工具（默认 9 个，全部开启最多 18 个，skills.enabled 可隐藏技能工具）
 
 1. `workspace_list()`（只读）
    - 顶层返回 `default_workspace`（物理路径或 `null`）与 `workspace_selection_note` 选区规则；每项返回 `is_default`、权限、git、edit_mode（in-place-git/in-place-backup/worktree/none/unavailable）、pwsh_available、pwsh_sandbox（workspace-write/read-only/disabled）、开启命令时的 `pwsh_boundary` 风险边界说明与可复用 active_task_id；root 额外有 branch/clean。

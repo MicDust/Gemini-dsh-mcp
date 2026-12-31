@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import type { BridgeConfig, BuildProfileConfig, BuildSettings, BuildStepName, GhostSettings, IsolationSettings, McpGatewaySettings, McpServerConfig, PwshAccess, SkillSettings, WorkspaceAccess } from "./types.js";
+import type { BridgeConfig, BuildProfileConfig, BuildSettings, BuildStepName, GhostSettings, GitSettings, IsolationSettings, McpGatewaySettings, McpServerConfig, PwshAccess, PwshSandboxPolicy, SkillSettings, WorkspaceAccess } from "./types.js";
 import { BridgeError, redact } from "./common.js";
 import { DEFAULT_REDIRECT_URI_PATTERNS, validateRedirectPattern } from "../scripts/oauth_core.mjs";
 
@@ -12,7 +12,11 @@ export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
 export const REQUIRED_BLOCKS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pfx", "**/.credentials.yaml", "**/*secret*", "**/.git/**"];
 const workspaceGroupSchema = z.union([
   z.array(z.string().min(1)),
-  z.object({ enable_pwsh: z.boolean().default(false), paths: z.array(z.string().min(1)).nullish() }).strict()
+  z.object({
+    enable_pwsh: z.boolean().default(false),
+    sandbox: z.enum(["restricted", "full_access"]).optional(),
+    paths: z.array(z.string().min(1)).nullish()
+  }).strict()
 ]).nullish();
 const ghostDefaults = {
   enabled: false, allow_actions: false, binary: "~/.agents/tools/ghost/ghost-mcp.exe",
@@ -24,6 +28,12 @@ const buildDefaults: BuildSettings = Object.freeze({
   max_concurrent: 2,
   profiles: Object.freeze({}),
   workspace_profiles: Object.freeze({})
+});
+const gitDefaults: GitSettings = Object.freeze({
+  enabled: false,
+  allow_push: false,
+  allow_local_remotes: false,
+  timeout_ms: 30000
 });
 const mcpGatewayDefaults: McpGatewaySettings = Object.freeze({
   enabled: false,
@@ -74,6 +84,12 @@ const schema = z.object({
     max_concurrent: z.number().int().min(1).max(8).default(buildDefaults.max_concurrent),
     profiles: z.record(z.string().regex(PROFILE_NAME_REGEX).max(64), buildProfileSchema).default({}),
     workspace_profiles: z.record(z.string().min(1).max(1024), z.array(z.string().regex(PROFILE_NAME_REGEX).max(64)).max(32)).default({})
+  }).strict().nullish(),
+  git: z.object({
+    enabled: z.boolean().default(gitDefaults.enabled),
+    allow_push: z.boolean().default(gitDefaults.allow_push),
+    allow_local_remotes: z.boolean().default(gitDefaults.allow_local_remotes),
+    timeout_ms: z.number().int().min(1000).max(40000).default(gitDefaults.timeout_ms)
   }).strict().nullish(),
   mcp_gateway: z.object({
     enabled: z.boolean().default(mcpGatewayDefaults.enabled),
@@ -144,6 +160,9 @@ export function ghostSettings(config: BridgeConfig, env: NodeJS.ProcessEnv = pro
 }
 export function buildSettings(config: BridgeConfig): BuildSettings {
   return config.build ?? buildDefaults;
+}
+export function gitSettings(config: BridgeConfig): GitSettings {
+  return config.git ?? gitDefaults;
 }
 export function mcpGatewaySettings(config: BridgeConfig): McpGatewaySettings {
   return config.mcp_gateway ?? mcpGatewayDefaults;
@@ -353,6 +372,9 @@ export function requireWritable(config: BridgeConfig, requestedOrPhysical: strin
 export function pwshAccess(config: BridgeConfig): PwshAccess {
   return config.pwsh_access ?? { read_write: config.security.enable_pwsh, read_only: false };
 }
+export function pwshRwSandbox(config: BridgeConfig): PwshSandboxPolicy {
+  return config.pwsh_rw_sandbox ?? "restricted";
+}
 export function workspacePwshEnabled(config: BridgeConfig, requestedOrPhysical: string): boolean {
   try {
     const physical = realPathAllowMissing(expandPath(requestedOrPhysical));
@@ -399,13 +421,16 @@ export class ConfigLoader {
       for (const key of ["ADMIN_APPROVAL_SECRET", "OAUTH_CLIENT_SECRET", "STATIC_BEARER_TOKEN"]) if (!/^[a-fA-F0-9]{64}$/.test(env[key] ?? "")) throw new BridgeError("SECRET_INVALID", `请运行 init_env.ps1 初始化 ${key}，必须为 32 字节随机十六进制值。`);
       if (!env.OAUTH_CLIENT_ID) throw new BridgeError("CLIENT_INVALID", "缺少 OAUTH_CLIENT_ID，请初始化环境。");
       const legacy = Array.isArray(raw.allowed_workspaces);
-      const parseTier = (tier: z.infer<typeof workspaceGroupSchema>, fallbackPwsh: boolean): { paths: readonly string[]; enablePwsh: boolean; explicitObject: boolean } => {
+      const parseTier = (tier: z.infer<typeof workspaceGroupSchema>, fallbackPwsh: boolean): { paths: readonly string[]; enablePwsh: boolean; sandbox?: PwshSandboxPolicy; explicitObject: boolean } => {
         if (!tier) return { paths: [], enablePwsh: fallbackPwsh, explicitObject: false };
         if (Array.isArray(tier)) return { paths: tier, enablePwsh: fallbackPwsh, explicitObject: false };
-        return { paths: tier.paths ?? [], enablePwsh: tier.enable_pwsh, explicitObject: true };
+        return { paths: tier.paths ?? [], enablePwsh: tier.enable_pwsh, ...(tier.sandbox ? { sandbox: tier.sandbox } : {}), explicitObject: true };
       };
       const legacyPwsh = raw.security.enable_pwsh ?? false;
       const roGroup = Array.isArray(raw.allowed_workspaces) ? { paths: raw.allowed_workspaces, enablePwsh: false, explicitObject: false } : parseTier(raw.allowed_workspaces.read_only, false);
+      if (roGroup.sandbox === "full_access") {
+        throw new BridgeError("PWSH_SANDBOX_FORBIDDEN", "allowed_workspaces.read_only 只读档禁止设置 sandbox: \"full_access\"（只读档命令始终强制 read-only 沙盒）。");
+      }
       const rwGroup = Array.isArray(raw.allowed_workspaces) ? { paths: [] as string[], enablePwsh: false, explicitObject: false } : parseTier(raw.allowed_workspaces.read_write, legacyPwsh);
       const redundantGlobalPwsh = (roGroup.explicitObject || rwGroup.explicitObject) && raw.security.enable_pwsh !== undefined;
       const normalizeRoots = (items: readonly string[]): string[] => [...new Map(items.map(item => {
@@ -622,8 +647,10 @@ export class ConfigLoader {
         readonly_workspaces: Object.freeze(readonlyRoots),
         ...(defaultWorkspace ? { default_workspace: defaultWorkspace } : {}),
         pwsh_access: tierPwsh,
+        ...(rwGroup.sandbox === "full_access" ? { pwsh_rw_sandbox: "full_access" as const } : {}),
         skills: Object.freeze({ enabled, user_dir: userDir, workspace_skills }),
         build: buildSnapshot,
+        git: Object.freeze({ ...(raw.git ?? gitDefaults) }),
         mcp_gateway: mcpSnapshot,
         // 保留逻辑路径，子进程每次启动时都要重新检查目录联接和软链接的实际目标。
         ghost: Object.freeze({ ...ghostRaw, binary: expandPath(ghostRaw.binary) }),
